@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis — Central de Comando e Agente Local",
+  "description": "Assistente inteligente estilo Jarvis com conversa por voz, sistema de concessão obrigatória, integração de pastas, Chrome/YouTube, Blender 3D e agente local para PC.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

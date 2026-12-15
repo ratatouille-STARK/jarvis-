@@ -1,0 +1,552 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Configuracoes de personalidade, voz ao vivo, revisao cruzada, radar GitHub e modo cognitivo do Jarvis por usuario.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "personalityMode": {
+          "type": "string",
+          "enum": ["stark_witty", "relaxed_partner", "direct_pro"]
+        },
+        "voiceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "vadSensitivity": {
+          "type": "string",
+          "enum": ["fast", "natural", "reflective"]
+        },
+        "cognitiveMode": {
+          "type": "string",
+          "enum": ["balanced", "rigorous", "creative", "multi_ai"]
+        },
+        "visualTheme": {
+          "type": "string",
+          "enum": ["jarvis", "ruby"]
+        },
+        "defaultMissionCycles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "openRoutingPriority": {
+          "type": "string",
+          "enum": ["open_ceiling_first", "gemini_first", "auto_domain"]
+        },
+        "preferredOpenFamily": {
+          "type": "string",
+          "enum": ["auto", "kimi", "qwen", "deepseek", "llama", "gpt_oss"]
+        },
+        "crossReviewEnabled": {
+          "type": "boolean"
+        },
+        "autoEvolutionEnabled": {
+          "type": "boolean"
+        },
+        "huntPausedUntilIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "huntThrottleLevel": {
+          "type": "string",
+          "enum": ["normal", "reduced", "paused"]
+        },
+        "dailyBriefingEnabled": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "personalityMode", "voiceName", "createdAt", "updatedAt"]
+    },
+    "CerebroMemory": {
+      "title": "CerebroMemory",
+      "description": "Memoria semantica e por intencao do modulo Cerebro sobre projetos, preferencias, apelidos e referencias verificadas.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["preference", "project", "habit", "shortcut", "knowledge", "legal_ref"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1800
+        },
+        "aliases": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Vetor semantico compacto (<= 256 dimensoes) para recuperacao por similaridade."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "category", "title", "content", "createdAt", "updatedAt"]
+    },
+    "ConversationEpisode": {
+      "title": "ConversationEpisode",
+      "description": "Arquivo episodico completo de dialogos e raciocinios do usuario para recall continuo.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "transcriptText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000
+        },
+        "turnCount": {
+          "type": "integer"
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Vetor semantico compacto (<= 256 dimensoes) do episodio."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "sessionLabel", "summary", "transcriptText", "turnCount", "createdAt", "updatedAt"]
+    },
+    "ValidatedSkill": {
+      "title": "ValidatedSkill",
+      "description": "Habilidade ou script validado (exit code 0 + aprovacao) armazenado automaticamente para reutilizacao pelo Jarvis.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "domain": {
+          "type": "string",
+          "enum": ["blender", "code", "system", "research", "mcp", "studio", "video"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "validatedScript": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 6000
+        },
+        "usageCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Vetor semantico compacto (<= 256 dimensoes) da skill."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "domain", "summary", "validatedScript", "usageCount", "createdAt", "updatedAt"]
+    },
+    "McpServerConfig": {
+      "title": "McpServerConfig",
+      "description": "Configuracao de servidores MCP remotos ou locais (stdio via Agente PC) registrados pelo usuario.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "transport": {
+          "type": "string",
+          "enum": ["remote_http", "local_stdio"]
+        },
+        "endpointOrCommand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "args": {
+          "type": "array"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "requireConcession": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "transport", "endpointOrCommand", "enabled", "requireConcession", "createdAt", "updatedAt"]
+    },
+    "EvolutionProposal": {
+      "title": "EvolutionProposal",
+      "description": "Propostas de evolucao GitHub/MCP em quarentena analisadas pelo radar e aguardando concessao.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "repoFullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "repoUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "category": {
+          "type": "string",
+          "enum": ["mcp", "skill", "tool"]
+        },
+        "stars": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000
+        },
+        "license": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "ramEstimateMb": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32768
+        },
+        "compatibility8Gb": {
+          "type": "string",
+          "enum": ["safe", "caution", "heavy_blocked"]
+        },
+        "whatItDoes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "howItImprovesJarvis": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "realRisks": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "installMethod": {
+          "type": "string",
+          "enum": ["remote_mcp", "local_stdio_mcp", "reference_only"]
+        },
+        "suggestedEndpointOrCmd": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "crossReviewNote": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "repoFullName", "repoUrl", "title", "category", "compatibility8Gb", "whatItDoes", "howItImprovesJarvis", "realRisks", "installMethod", "status", "createdAt", "updatedAt"]
+    },
+    "AuditRecord": {
+      "title": "AuditRecord",
+      "description": "Registro historico de decisoes na Fila de Concessao.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "enum": ["files", "browser", "optimize", "blender", "download", "system", "git", "vision_input", "mcp", "mission", "studio", "reverse_eng", "evolution"]
+        },
+        "riskLevel": {
+          "type": "string",
+          "enum": ["low", "medium", "high"]
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["Autorizado", "Negado", "Falha"]
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "details": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "category", "riskLevel", "decision", "target", "details", "createdAt"]
+    },
+    "ModelCategoryRanking": {
+      "title": "ModelCategoryRanking",
+      "description": "Ranking persistido de modelos campeões por categoria de tarefa para roteamento sem latência.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "domain": {
+          "type": "string",
+          "enum": ["code_git", "blender_3d", "research_legal", "vision_screen", "studio_creative", "music_composition", "reverse_engineering", "quick_general"]
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "providerLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "avgLatencyMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        },
+        "successCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "failCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "domain", "modelId", "providerId", "providerLabel", "score", "avgLatencyMs", "successCount", "failCount", "createdAt", "updatedAt"]
+    },
+    "JarvisReminder": {
+      "title": "JarvisReminder",
+      "description": "Lembretes e compromissos com disparo de aviso com 2 horas de antecedência e entrega após confirmação.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "targetTimeIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "notifyAtIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "pending_permission", "delivered", "dismissed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "details", "targetTimeIso", "notifyAtIso", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfil e preferencias cognitivas, visuais e de voz do Jarvis."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/CerebroMemory" },
+      "description": "Memorias semanticas e por intencao do Cerebro."
+    },
+    "/users/{userId}/episodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/ConversationEpisode" },
+      "description": "Historico episodico completo e indexado de conversas do usuario."
+    },
+    "/users/{userId}/skills/{skillId}": {
+      "schema": { "$ref": "#/entities/ValidatedSkill" },
+      "description": "Biblioteca de habilidades e scripts validados pelo loop autonomo."
+    },
+    "/users/{userId}/mcpServers/{serverId}": {
+      "schema": { "$ref": "#/entities/McpServerConfig" },
+      "description": "Servidores e plugins MCP locais e remotos cadastrados pelo usuario."
+    },
+    "/users/{userId}/evolutionProposals/{proposalId}": {
+      "schema": { "$ref": "#/entities/EvolutionProposal" },
+      "description": "Propostas de auto-evolucao GitHub/MCP em quarentena aguardando decisao do usuario."
+    },
+    "/users/{userId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditRecord" },
+      "description": "Historico imutavel de decisoes autorizadas ou negadas pelo usuario."
+    },
+    "/users/{userId}/modelRankings/{rankingId}": {
+      "schema": { "$ref": "#/entities/ModelCategoryRanking" },
+      "description": "Memória de desempenho dos modelos por categoria para resposta imediata."
+    },
+    "/users/{userId}/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/JarvisReminder" },
+      "description": "Agenda de compromissos com antecedência automática de 2 horas."
+    }
+  }
+}

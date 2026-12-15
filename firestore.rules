@@ -1,0 +1,449 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidEmbedding(data) {
+      return !('embedding' in data) || (
+        data.embedding is list
+        && data.embedding.size() <= 256
+        && (data.embedding.size() == 0 || data.embedding[0] is number)
+      );
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.uid is string
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.personalityMode in ['stark_witty', 'relaxed_partner', 'direct_pro']
+        && data.voiceName is string
+        && data.voiceName.size() >= 1
+        && data.voiceName.size() <= 64
+        && (!('vadSensitivity' in data) || data.vadSensitivity in ['fast', 'natural', 'reflective'])
+        && (!('cognitiveMode' in data) || data.cognitiveMode in ['balanced', 'rigorous', 'creative', 'multi_ai'])
+        && (!('visualTheme' in data) || data.visualTheme in ['jarvis', 'ruby'])
+        && (!('defaultMissionCycles' in data) || (data.defaultMissionCycles is int && data.defaultMissionCycles >= 1 && data.defaultMissionCycles <= 5))
+        && (!('openRoutingPriority' in data) || data.openRoutingPriority in ['open_ceiling_first', 'gemini_first', 'auto_domain'])
+        && (!('preferredOpenFamily' in data) || data.preferredOpenFamily in ['auto', 'kimi', 'qwen', 'deepseek', 'llama', 'gpt_oss'])
+        && (!('crossReviewEnabled' in data) || data.crossReviewEnabled is bool)
+        && (!('autoEvolutionEnabled' in data) || data.autoEvolutionEnabled is bool)
+        && (!('huntPausedUntilIso' in data) || (data.huntPausedUntilIso is string && data.huntPausedUntilIso.size() <= 64))
+        && (!('huntThrottleLevel' in data) || data.huntThrottleLevel in ['normal', 'reduced', 'paused'])
+        && (!('dailyBriefingEnabled' in data) || data.dailyBriefingEnabled is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCerebroMemory(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.category in ['preference', 'project', 'habit', 'shortcut', 'knowledge', 'legal_ref']
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 1800
+        && (!('aliases' in data) || (data.aliases is string && data.aliases.size() <= 240))
+        && (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 500))
+        && isValidEmbedding(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEpisode(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.sessionLabel is string
+        && data.sessionLabel.size() >= 1
+        && data.sessionLabel.size() <= 140
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 600
+        && data.transcriptText is string
+        && data.transcriptText.size() >= 1
+        && data.transcriptText.size() <= 16000
+        && data.turnCount is int
+        && data.turnCount >= 1
+        && data.turnCount <= 500
+        && isValidEmbedding(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSkill(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.domain in ['blender', 'code', 'system', 'research', 'mcp', 'studio', 'video']
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 600
+        && data.validatedScript is string
+        && data.validatedScript.size() >= 1
+        && data.validatedScript.size() <= 6000
+        && data.usageCount is int
+        && data.usageCount >= 1
+        && data.usageCount <= 100000
+        && isValidEmbedding(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMcpServer(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.transport in ['remote_http', 'local_stdio']
+        && data.endpointOrCommand is string
+        && data.endpointOrCommand.size() >= 1
+        && data.endpointOrCommand.size() <= 300
+        && (!('args' in data) || (
+          data.args is list
+          && data.args.size() <= 12
+          && (data.args.size() == 0 || (data.args[0] is string && data.args[0].size() <= 200))
+        ))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 300))
+        && data.enabled is bool
+        && data.requireConcession is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvolutionProposal(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.repoFullName is string
+        && data.repoFullName.size() >= 1
+        && data.repoFullName.size() <= 160
+        && data.repoUrl is string
+        && data.repoUrl.size() >= 1
+        && data.repoUrl.size() <= 400
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && data.category in ['mcp', 'skill', 'tool']
+        && data.stars is int
+        && data.stars >= 0
+        && data.stars <= 10000000
+        && data.license is string
+        && data.license.size() >= 1
+        && data.license.size() <= 60
+        && data.ramEstimateMb is int
+        && data.ramEstimateMb >= 0
+        && data.ramEstimateMb <= 32768
+        && data.compatibility8Gb in ['safe', 'caution', 'heavy_blocked']
+        && data.whatItDoes is string
+        && data.whatItDoes.size() >= 1
+        && data.whatItDoes.size() <= 500
+        && data.howItImprovesJarvis is string
+        && data.howItImprovesJarvis.size() >= 1
+        && data.howItImprovesJarvis.size() <= 500
+        && data.realRisks is string
+        && data.realRisks.size() >= 1
+        && data.realRisks.size() <= 500
+        && data.installMethod in ['remote_mcp', 'local_stdio_mcp', 'reference_only']
+        && (!('suggestedEndpointOrCmd' in data) || (data.suggestedEndpointOrCmd is string && data.suggestedEndpointOrCmd.size() <= 300))
+        && (!('suggestedArgs' in data) || (
+          data.suggestedArgs is list
+          && data.suggestedArgs.size() <= 12
+          && (data.suggestedArgs.size() == 0 || (data.suggestedArgs[0] is string && data.suggestedArgs[0].size() <= 200))
+        ))
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!('crossReviewNote' in data) || (data.crossReviewNote is string && data.crossReviewNote.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditRecord(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.category in ['files', 'browser', 'optimize', 'blender', 'download', 'system', 'git', 'vision_input', 'mcp', 'mission', 'studio', 'reverse_eng', 'evolution']
+        && data.riskLevel in ['low', 'medium', 'high']
+        && data.decision in ['Autorizado', 'Negado', 'Falha']
+        && data.target is string
+        && data.target.size() >= 1
+        && data.target.size() <= 300
+        && data.details is string
+        && data.details.size() >= 1
+        && data.details.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && incoming().keys().hasAll(['uid', 'displayName', 'personalityMode', 'voiceName', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'displayName', 'personalityMode', 'voiceName', 'vadSensitivity', 'cognitiveMode', 'visualTheme', 'defaultMissionCycles', 'openRoutingPriority', 'preferredOpenFamily', 'crossReviewEnabled', 'autoEvolutionEnabled', 'huntPausedUntilIso', 'huntThrottleLevel', 'dailyBriefingEnabled', 'createdAt', 'updatedAt'])
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'personalityMode', 'voiceName', 'vadSensitivity', 'cognitiveMode', 'visualTheme', 'defaultMissionCycles', 'openRoutingPriority', 'preferredOpenFamily', 'crossReviewEnabled', 'autoEvolutionEnabled', 'huntPausedUntilIso', 'huntThrottleLevel', 'dailyBriefingEnabled', 'updatedAt']);
+      allow delete: if false;
+
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(memoryId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'category', 'title', 'content', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'category', 'title', 'content', 'aliases', 'sourceUrl', 'embedding', 'createdAt', 'updatedAt'])
+          && isValidCerebroMemory(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(memoryId)
+          && isValidCerebroMemory(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'content', 'aliases', 'sourceUrl', 'embedding', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(memoryId);
+      }
+
+      match /episodes/{episodeId} {
+        allow get: if isOwner(userId) && isValidId(episodeId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(episodeId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'sessionLabel', 'summary', 'transcriptText', 'turnCount', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'sessionLabel', 'summary', 'transcriptText', 'turnCount', 'embedding', 'createdAt', 'updatedAt'])
+          && isValidEpisode(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(episodeId)
+          && isValidEpisode(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sessionLabel', 'summary', 'transcriptText', 'turnCount', 'embedding', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(episodeId);
+      }
+
+      match /skills/{skillId} {
+        allow get: if isOwner(userId) && isValidId(skillId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(skillId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'title', 'domain', 'summary', 'validatedScript', 'usageCount', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'title', 'domain', 'summary', 'validatedScript', 'usageCount', 'embedding', 'createdAt', 'updatedAt'])
+          && isValidSkill(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(skillId)
+          && isValidSkill(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'domain', 'summary', 'validatedScript', 'usageCount', 'embedding', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(skillId);
+      }
+
+      match /mcpServers/{serverId} {
+        allow get: if isOwner(userId) && isValidId(serverId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(serverId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'name', 'transport', 'endpointOrCommand', 'enabled', 'requireConcession', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'name', 'transport', 'endpointOrCommand', 'args', 'description', 'enabled', 'requireConcession', 'createdAt', 'updatedAt'])
+          && isValidMcpServer(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(serverId)
+          && isValidMcpServer(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'transport', 'endpointOrCommand', 'args', 'description', 'enabled', 'requireConcession', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(serverId);
+      }
+
+      match /evolutionProposals/{proposalId} {
+        allow get: if isOwner(userId) && isValidId(proposalId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(proposalId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'repoFullName', 'repoUrl', 'title', 'category', 'stars', 'license', 'ramEstimateMb', 'compatibility8Gb', 'whatItDoes', 'howItImprovesJarvis', 'realRisks', 'installMethod', 'status', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'repoFullName', 'repoUrl', 'title', 'category', 'stars', 'license', 'ramEstimateMb', 'compatibility8Gb', 'whatItDoes', 'howItImprovesJarvis', 'realRisks', 'installMethod', 'suggestedEndpointOrCmd', 'suggestedArgs', 'status', 'crossReviewNote', 'createdAt', 'updatedAt'])
+          && isValidEvolutionProposal(incoming(), userId)
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(proposalId)
+          && isValidEvolutionProposal(incoming(), userId)
+          && existing().status == 'pending'
+          && incoming().status in ['approved', 'rejected']
+          && incoming().ownerId == existing().ownerId
+          && incoming().repoFullName == existing().repoFullName
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(proposalId);
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(logId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'title', 'category', 'riskLevel', 'decision', 'target', 'details', 'createdAt'])
+          && incoming().keys().hasOnly(['ownerId', 'title', 'category', 'riskLevel', 'decision', 'target', 'details', 'createdAt'])
+          && isValidAuditRecord(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      function isValidModelRanking(data, userId) {
+        return data.ownerId is string
+          && data.ownerId == userId
+          && isValidId(data.ownerId)
+          && data.domain in ['code_git', 'blender_3d', 'research_legal', 'vision_screen', 'studio_creative', 'music_composition', 'reverse_engineering', 'quick_general']
+          && data.modelId is string
+          && data.modelId.size() >= 1
+          && data.modelId.size() <= 160
+          && data.providerId is string
+          && data.providerId.size() >= 1
+          && data.providerId.size() <= 60
+          && data.providerLabel is string
+          && data.providerLabel.size() >= 1
+          && data.providerLabel.size() <= 120
+          && data.score is number
+          && data.score >= 0
+          && data.score <= 1000
+          && data.avgLatencyMs is int
+          && data.avgLatencyMs >= 0
+          && data.avgLatencyMs <= 120000
+          && data.successCount is int
+          && data.successCount >= 0
+          && data.successCount <= 1000000
+          && data.failCount is int
+          && data.failCount >= 0
+          && data.failCount <= 1000000
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      match /modelRankings/{rankingId} {
+        allow get: if isOwner(userId) && isValidId(rankingId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(rankingId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'domain', 'modelId', 'providerId', 'providerLabel', 'score', 'avgLatencyMs', 'successCount', 'failCount', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'domain', 'modelId', 'providerId', 'providerLabel', 'score', 'avgLatencyMs', 'successCount', 'failCount', 'createdAt', 'updatedAt'])
+          && isValidModelRanking(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(rankingId)
+          && isValidModelRanking(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().domain == existing().domain
+          && incoming().modelId == existing().modelId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['providerId', 'providerLabel', 'score', 'avgLatencyMs', 'successCount', 'failCount', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(rankingId);
+      }
+
+      function isValidReminder(data, userId) {
+        return data.ownerId is string
+          && data.ownerId == userId
+          && isValidId(data.ownerId)
+          && data.title is string
+          && data.title.size() >= 1
+          && data.title.size() <= 160
+          && data.details is string
+          && data.details.size() <= 800
+          && data.targetTimeIso is string
+          && data.targetTimeIso.size() >= 10
+          && data.targetTimeIso.size() <= 64
+          && data.notifyAtIso is string
+          && data.notifyAtIso.size() >= 10
+          && data.notifyAtIso.size() <= 64
+          && data.status in ['scheduled', 'pending_permission', 'delivered', 'dismissed']
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      match /reminders/{reminderId} {
+        allow get: if isOwner(userId) && isValidId(reminderId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(reminderId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'title', 'details', 'targetTimeIso', 'notifyAtIso', 'status', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'title', 'details', 'targetTimeIso', 'notifyAtIso', 'status', 'createdAt', 'updatedAt'])
+          && isValidReminder(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(reminderId)
+          && isValidReminder(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'details', 'targetTimeIso', 'notifyAtIso', 'status', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(reminderId);
+      }
+    }
+  }
+}
