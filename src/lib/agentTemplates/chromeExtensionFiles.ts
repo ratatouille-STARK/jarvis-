@@ -112,17 +112,25 @@ window.addEventListener('message', (event) => {
 export const CHROME_CONTENT_JS = `// Jarvis YouTube DOM Controller (auto-pula anuncios + controle direto de player)
 function trySkipYouTubeAd() {
   const selectors = [
-    '.ytp-ad-skip-button',
     '.ytp-skip-ad-button',
+    '.ytp-ad-skip-button',
     '.ytp-ad-skip-button-modern',
     '.ytp-ad-skip-button-container button',
     'button[id^="skip-button"]',
+    '[class*="skip-ad"] button',
+    '.ytp-skip-ad-button__text',
   ];
   for (const sel of selectors) {
-    const btn = document.querySelector(sel);
-    if (btn && btn instanceof HTMLElement && btn.offsetParent !== null) {
-      btn.click();
-      return true;
+    const nodes = document.querySelectorAll(sel);
+    for (const node of nodes) {
+      const btn = node.closest ? (node.closest('button') || node) : node;
+      if (btn && btn instanceof HTMLElement) {
+        const rect = btn.getBoundingClientRect();
+        if (btn.offsetParent !== null || (rect.width > 0 && rect.height > 0)) {
+          btn.click();
+          return true;
+        }
+      }
     }
   }
   return false;
@@ -141,11 +149,72 @@ function startAdWatcher() {
 
 startAdWatcher();
 
+function dispatchFullscreenKeyF() {
+  const target = document.getElementById('movie_player') || document.querySelector('video') || document.body;
+  if (!target) return;
+  try {
+    target.focus?.();
+  } catch {}
+  for (const evtName of ['keydown', 'keypress', 'keyup']) {
+    target.dispatchEvent(
+      new KeyboardEvent(evtName, {
+        key: 'f',
+        code: 'KeyF',
+        keyCode: 70,
+        which: 70,
+        bubbles: true,
+        cancelable: true,
+      })
+    );
+  }
+}
+
+async function applyEnterFullscreen() {
+  const player = document.getElementById('movie_player');
+  const video = document.querySelector('video');
+  const isAlreadyFs = () =>
+    Boolean(document.fullscreenElement || (player && player.classList.contains('ytp-fullscreen')));
+
+  if (isAlreadyFs()) {
+    return { ok: true, message: 'O vídeo já está em tela cheia.' };
+  }
+
+  const fsBtn = document.querySelector('.ytp-fullscreen-button');
+  if (fsBtn instanceof HTMLElement) {
+    fsBtn.click();
+    await new Promise((r) => setTimeout(r, 180));
+  }
+  if (!isAlreadyFs()) {
+    const fsTarget = player || video;
+    if (fsTarget && typeof fsTarget.requestFullscreen === 'function') {
+      await fsTarget.requestFullscreen().catch(() => {});
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  if (!isAlreadyFs()) {
+    dispatchFullscreenKeyF();
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  const active = isAlreadyFs();
+  return {
+    ok: active,
+    message: active
+      ? 'Tela cheia ativada no YouTube.'
+      : 'Não foi possível confirmar tela cheia no player do YouTube.',
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || !msg.command) return false;
   if (msg.command === 'skip_ad') {
     const skipped = trySkipYouTubeAd();
-    sendResponse({ ok: true, skipped });
+    sendResponse({
+      ok: skipped,
+      skipped,
+      message: skipped
+        ? 'Anúncio pulado no YouTube.'
+        : 'Nenhum botão de pular anúncio visível no momento.',
+    });
     return true;
   }
   if (msg.command === 'toggle_play_pause') {
@@ -153,9 +222,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (video) {
       if (video.paused) void video.play();
       else video.pause();
-      sendResponse({ ok: true, paused: video.paused });
+      sendResponse({
+        ok: true,
+        paused: video.paused,
+        message: video.paused ? 'Vídeo pausado.' : 'Reprodução retomada.',
+      });
       return true;
     }
+    sendResponse({ ok: false, message: 'Nenhum player de vídeo encontrado na aba.' });
+    return true;
+  }
+  if (msg.command === 'seek_forward' || msg.command === 'seek_backward') {
+    const video = document.querySelector('video');
+    if (video) {
+      const delta = Math.abs(Number(msg.seconds) || 10) * (msg.command === 'seek_backward' ? -1 : 1);
+      video.currentTime = Math.max(0, (video.currentTime || 0) + delta);
+      sendResponse({
+        ok: true,
+        currentTime: video.currentTime,
+        message:
+          delta > 0
+            ? 'Avançou ' + Math.abs(delta) + ' segundos no vídeo.'
+            : 'Voltou ' + Math.abs(delta) + ' segundos no vídeo.',
+      });
+      return true;
+    }
+    sendResponse({ ok: false, message: 'Nenhum player de vídeo encontrado na aba.' });
+    return true;
   }
   if (msg.command === 'exit_fullscreen') {
     void (async () => {
@@ -174,25 +267,36 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({
           ok: !document.fullscreenElement,
           exited: !document.fullscreenElement,
+          message: !document.fullscreenElement ? 'Saiu da tela cheia.' : 'Não foi possível sair da tela cheia.',
         });
       } catch (err) {
         sendResponse({
           ok: !document.fullscreenElement,
           error: err && err.message ? err.message : 'Falha ao sair da tela cheia.',
+          message: err && err.message ? err.message : 'Falha ao sair da tela cheia.',
         });
       }
     })();
     return true;
   }
   if (msg.command === 'enter_fullscreen') {
-    const fsBtn = document.querySelector('.ytp-fullscreen-button');
-    if (fsBtn instanceof HTMLElement && !document.fullscreenElement) {
-      fsBtn.click();
-    }
-    sendResponse({ ok: true });
+    void applyEnterFullscreen().then((res) => sendResponse(res));
     return true;
   }
-  sendResponse({ ok: false });
+  if (msg.command === 'toggle_fullscreen') {
+    const player = document.getElementById('movie_player');
+    const isFs = Boolean(document.fullscreenElement || (player && player.classList.contains('ytp-fullscreen')));
+    if (isFs) {
+      const fsBtn = document.querySelector('.ytp-fullscreen-button');
+      if (fsBtn instanceof HTMLElement) fsBtn.click();
+      else if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+      sendResponse({ ok: true, message: 'Tela cheia alternada.' });
+      return true;
+    }
+    void applyEnterFullscreen().then((res) => sendResponse(res));
+    return true;
+  }
+  sendResponse({ ok: false, message: 'Comando não suportado nesta página.' });
   return false;
 });
 `;
@@ -393,10 +497,23 @@ async function ackCommand(id, ok, message) {
   }
 }
 
+async function sendCommandToTabWithInject(tabId, payload) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, payload);
+  } catch {
+    if (chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+      await new Promise((r) => setTimeout(r, 120));
+      return await chrome.tabs.sendMessage(tabId, payload);
+    }
+    throw new Error('Falha ao injetar content.js na aba do YouTube.');
+  }
+}
+
 async function handleBridgeCommand(cmd) {
   const command = cmd.command;
-  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const activeTab = tabs[0];
+  const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const activeTab = activeTabs[0];
 
   if (command === 'open_tab' && cmd.url) {
     const created = await chrome.tabs.create({ url: cmd.url });
@@ -420,9 +537,37 @@ async function handleBridgeCommand(cmd) {
     }
     return { ok: true, message: command === 'next_tab' ? 'Avançou para a próxima aba.' : 'Voltou para a aba anterior.' };
   }
-  if (activeTab && activeTab.id) {
+
+  let targetTab = activeTab && activeTab.url && /youtube\\.com/i.test(activeTab.url) ? activeTab : null;
+  if (!targetTab) {
+    const ytTabs = await chrome.tabs.query({ url: '*://*.youtube.com/*' });
+    targetTab =
+      ytTabs.find((t) => t.active && /\\/watch/i.test(t.url || '')) ||
+      ytTabs.find((t) => /\\/watch/i.test(t.url || '')) ||
+      ytTabs.find((t) => t.active) ||
+      ytTabs[0] ||
+      activeTab ||
+      null;
+  }
+
+  if (targetTab && targetTab.id) {
+    const needsFocus =
+      command === 'enter_fullscreen' ||
+      command === 'exit_fullscreen' ||
+      command === 'toggle_fullscreen';
+    if (needsFocus) {
+      if (typeof targetTab.windowId === 'number') {
+        await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => {});
+      }
+      await chrome.tabs.update(targetTab.id, { active: true }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 120));
+    }
+
     try {
-      const resp = await chrome.tabs.sendMessage(activeTab.id, { command });
+      const resp = await sendCommandToTabWithInject(targetTab.id, {
+        command,
+        seconds: typeof cmd.seconds === 'number' ? cmd.seconds : undefined,
+      });
       if (command === 'exit_fullscreen' && resp && resp.ok === false) {
         const win = await chrome.windows.getLastFocused();
         if (win && win.id && win.state === 'fullscreen') {
@@ -430,7 +575,11 @@ async function handleBridgeCommand(cmd) {
           return { ok: true, message: 'Tela cheia encerrada na janela do Chrome.' };
         }
       }
-      return { ok: Boolean(resp?.ok !== false), message: 'Comando "' + command + '" aplicado na aba ativa.' };
+      const ok = Boolean(resp && resp.ok === true);
+      const message =
+        (resp && typeof resp.message === 'string' && resp.message) ||
+        (ok ? 'Comando "' + command + '" aplicado no YouTube/Chrome.' : 'Falha ao executar "' + command + '" na guia.');
+      return { ok, message };
     } catch {
       if (command === 'exit_fullscreen') {
         const win = await chrome.windows.getLastFocused();
@@ -439,10 +588,10 @@ async function handleBridgeCommand(cmd) {
           return { ok: true, message: 'Tela cheia encerrada na janela do Chrome.' };
         }
       }
-      return { ok: false, message: 'Aba ativa não respondeu ao script (abra uma guia do YouTube).' };
+      return { ok: false, message: 'Nenhuma guia do YouTube respondeu ao controle.' };
     }
   }
-  return { ok: false, message: 'Nenhuma aba ativa detectada.' };
+  return { ok: false, message: 'Nenhuma guia do YouTube aberta detectada.' };
 }
 
 async function pollBridgeOnce() {

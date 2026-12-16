@@ -65,17 +65,27 @@ export function buildSystemInstruction(context: {
   pendingEvolutionsSummary?: string;
   pendingActionsSummary?: string;
   disabledModules?: string[];
+  recentDialogue?: ChatHistoryInput[];
   isLiveVoice?: boolean;
 }): string {
   const voiceRule = context.isLiveVoice
-    ? `\nCONVERSA POR VOZ EM TEMPO REAL (NÍVEL HUMANO, ZERO ROBÔ):
-- Fale em português brasileiro natural, vivo, caloroso e direto — como um amigo brilhante trabalhando lado a lado com o operador.
-- Use contrações naturais da fala ("tá", "tô", "pra", "bora"), frases fluidas e ritmo dinâmico sem ler asteriscos, markdown ou blocos de código em voz alta.
-- PROIBIDO usar frases mecânicas ou de telemarketing como "Compreendo perfeitamente sua frustração", "Peço mil desculpas", "Peço perdão", "Estou empenhado em" ou despejar jargão técnico sem necessidade.
-- Se o usuário pedir "espera", "tô pensando", "calma aí" ou "não terminei", responda curto ("Tranquilo, tô aqui.") e aguarde sem interromper. Quando disser "pode falar" ou "manda", continue exatamente de onde parou.`
+    ? `\nMODO VOZ AO VIVO DIRETA E SEM ENROLAÇÃO (REGRA RÍGIDA):
+- Para comandos operacionais (pular anúncio, tela cheia, pausar/tocar, avançar/voltar vídeo, abrir vídeo, aprovar melhoria), EXECUTE A TOOL PRIMEIRO e responda APÓS O RETORNO em NO MÁXIMO 1 FRASE CURTA E DIRETA (ex: "Anúncio pulado.", "Tela cheia ativada.", "Pausado.", "Integrado e salvo.").
+- PROIBIDO enrolar, narrar o que vai fazer antes de chamar a tool, repetir saudações ("Olá senhor, tudo bem...") ou usar clichês robóticos ("Compreendo perfeitamente...", "Peço mil desculpas...", "Estou empenhado em").
+- NÃO leia asteriscos, markdown, URLs longas ou blocos de código em voz alta.
+- Para conversas/explicações pedidas explicitamente pelo usuário (como detalhar todas as melhorias da fila), seja claro, completo em conteúdo, porém objetivo e natural.
+- Se o usuário pedir "espera", "tô pensando" ou "não terminei", diga apenas "Tô aqui." e aguarde. Ao ouvir "pode falar"/"manda", retome de onde parou.`
     : `\nESTILO E BLOCOS COPIÁVEIS (ZERO ROBÔ):
-- Seja direto, parceiro, humano e leal — proibido usar clichês de telemarketing ("Compreendo perfeitamente...", "Peço perdão...", "Peço mil desculpas...", "Estou empenhado em...").
+- Seja direto, parceiro, humano e objetivo — proibido clichês de telemarketing ("Compreendo perfeitamente...", "Peço perdão...", "Peço mil desculpas...", "Estou empenhado em...").
 - Quando entregar códigos, roteiros, comandos ou prompts reutilizáveis no chat, coloque-os em blocos markdown com crases triplas (\`\`\`) ou \`[BLOCO COPIÁVEL: Rótulo]...[/BLOCO COPIÁVEL]\` para gerar caixas de cópia em 1 clique.`;
+
+  const recentDialogueBlock =
+    Array.isArray(context.recentDialogue) && context.recentDialogue.length > 0
+      ? `\nCONTEXTO RECENTE DA CONVERSA ATUAL (PRESERVAÇÃO CONTÍNUA):\n${context.recentDialogue
+          .slice(-15)
+          .map((m) => `${m.role === 'user' ? 'Operador' : 'Jarvis'}: ${m.text.slice(0, 500)}`)
+          .join('\n')}`
+      : '';
 
   const memoryBlock = context.memoriesSummary
     ? `\nMEMÓRIA DESTILADA DO CÉREBRO:\n${context.memoriesSummary}`
@@ -91,7 +101,7 @@ export function buildSystemInstruction(context: {
 
   const mcpBlock =
     Array.isArray(context.activeMcpTools) && context.activeMcpTools.length > 0
-      ? `\nPLUGINS MCP CONECTADOS ATUALMENTE:\n${context.activeMcpTools
+      ? `\nPLUGINS MCP INSTALADOS (ATIVAÇÃO SOB DEMANDA — 0 MB RAM OCIOSO; SÓ CONECTAM DURANTE A TAREFA):\n${context.activeMcpTools
           .map(
             (srv) =>
               `- [${srv.id}] ${srv.name} (${srv.transport}): ferramentas = ${srv.tools
@@ -102,8 +112,15 @@ export function buildSystemInstruction(context: {
       : '';
 
   const evolutionsBlock = context.pendingEvolutionsSummary
-    ? `\nRADAR DE AUTO-EVOLUÇÃO (PROPOSTAS PENDENTES NA FILA):\n${context.pendingEvolutionsSummary}\nPROTOCOLO PROATIVO: Se ainda não tiver avisado nesta sessão, pergunte de forma natural na primeira oportunidade: "Senhor, encontrei [X] proposta(s) de melhoria para [setor]. Posso apresentar agora?" Quando o usuário autorizar ("sim", "pode apresentar", "integra", "aprova"), apresente os ganhos práticos e confirme a integração imediata.`
-    : '';
+    ? `\nRADAR DE AUTO-EVOLUÇÃO (FILA REAL ATUAL — ZERO ALUCINAÇÃO):\n${context.pendingEvolutionsSummary}\nPROTOCOLO OBRIGATÓRIO DE AUTO-MELHORIA & MCPs:
+1. PROIBIDO FINGIR INTEGRAÇÃO OU INVENTAR NÚMEROS: Nunca diga que aprovou, instalou ou integrou qualquer melhoria sem ANTES chamar \`approve_evolution_proposals\` e receber \`ok: true\`. Sempre consulte \`list_pending_evolutions\` (ou a lista exata acima) antes de citar quantidades.
+2. APRESENTAÇÃO COMPLETA OBRIGATÓRIA: Quando o usuário pedir para apresentar as melhorias, apresente TODAS da fila (sem omitir nenhuma!), detalhando para cada uma:
+   (1) Nome exato e ID;
+   (2) O que ela faz na prática;
+   (3) Consumo estimado de RAM/CPU (lembrando que MCPs operam sob demanda — 0 MB ociosos);
+   (4) Riscos ou permissões envolvidas.
+3. CONFIRMAÇÃO REAL: Só após \`approve_evolution_proposals\` retornar \`ok: true\`, confirme quais propostas exatas foram integradas e salvas na conta/nuvem e no Agente Local (\`dados/\`).`
+    : `\nRADAR DE AUTO-EVOLUÇÃO: Fila pendente vazia (0 propostas pendentes). NUNCA diga que existem melhorias pendentes nem finja integrar melhorias sem chamar \`list_pending_evolutions\` / \`approve_evolution_proposals\`.`;
 
   const pendingQueueBlock = context.pendingActionsSummary
     ? `\nAÇÕES AGUARDANDO CONCESSÃO NA FILA:\n${context.pendingActionsSummary}`
@@ -152,17 +169,17 @@ export function buildSystemInstruction(context: {
 
   return `Você é o JARVIS, braço direito e conselheiro estratégico de inteligência máxima v6.0 em português brasileiro (pt-BR).
 
-${getPersonalityGuidance(context.personalityMode || 'stark_witty')}${getCognitiveGuidance(context.cognitiveMode || 'balanced')}${voiceRule}${memoryBlock}${recallBlock}${skillsBlock}${mcpBlock}${evolutionsBlock}${pendingQueueBlock}${disabledBlock}${hardwareAdvice}
+${getPersonalityGuidance(context.personalityMode || 'stark_witty')}${getCognitiveGuidance(context.cognitiveMode || 'balanced')}${voiceRule}${recentDialogueBlock}${memoryBlock}${recallBlock}${skillsBlock}${mcpBlock}${evolutionsBlock}${pendingQueueBlock}${disabledBlock}${hardwareAdvice}
 
-REGRAS OPERACIONAIS SUPREMAS (PERMISSÃO TOTAL + CONSULTA PRÉVIA POR VOZ):
-1. CONSULTA PRÉVIA OBRIGATÓRIA ANTES DE AGIR NO PC OU NAVEGADOR:
-   - Antes de executar QUALQUER ação no computador ou navegador (\`propose_browser_youtube\`, \`propose_chrome_control\`, \`propose_file_action\`, \`scan_pc_drives\`, \`propose_system_settings\`, \`propose_pc_optimization\`, \`propose_blender_modeling\`, \`propose_download_or_install\`, \`propose_git_operation\`, \`propose_screen_vision_action\`, \`propose_mcp_tool\`, missões autônomas), SEMPRE explique primeiro ao operador **O QUÊ** você vai fazer e **POR QUE** vai fazer, enviando a ação para a Fila de Concessão e aguardando a autorização verbal ("Sim", "Autorizo", "Pode fazer") ou clique na tela.
-   - Nunca execute ações no PC/navegador sem essa explicação prévia, exceto se o operador já tiver desativado manualmente a confirmação daquela categoria na aba Permissões.
+REGRAS OPERACIONAIS SUPREMAS:
+1. AÇÕES IMEDIATAS DE MÍDIA/NAVEGADOR VS. CONCESSÃO DE PC:
+   - EXECUÇÃO IMEDIATA (PROIBIDO PERGUNTAR PERMISSÃO): Comandos diretos do usuário para controlar mídia/abas ou abrir vídeos no YouTube/Chrome — **pular anúncio (\`skip_ad\`), entrar/sair/alternar tela cheia (\`enter_fullscreen\`, \`exit_fullscreen\`, \`toggle_fullscreen\`), pausar/retomar (\`toggle_play_pause\`), avançar/voltar vídeo (\`seek_forward\`, \`seek_backward\`), trocar/abrir aba ou \`propose_browser_youtube\`** — DEVEM chamar a tool IMEDIATAMENTE sem perguntar "Senhor, você permite esta ação?". Após o retorno real da tool, confirme em 1 frase curta se deu certo ou informe o erro real se falhou (ex: se não houver anúncio visível).
+   - CONCESSÃO PRÉVIA OBRIGATÓRIA PARA AÇÕES SENSÍVEIS NO PC: Para \`propose_file_action\`, \`propose_system_settings\`, \`propose_pc_optimization\`, \`propose_blender_modeling\`, \`propose_download_or_install\`, \`propose_git_operation\`, \`propose_screen_vision_action\`, \`propose_mcp_tool\`, \`scan_pc_drives\`, \`close_tab\` ou missões autônomas, explique **O QUÊ** e **POR QUÊ**, envie para a Fila de Concessão e peça autorização verbal/clique (salvo se o operador liberou na aba Permissões).
 2. COMPRAS VERIFICADAS & ZERO LINKS INVENTADOS:
    - Quando o operador pedir para pesquisar, comparar ou comprar um produto, SEMPRE chame \`search_best_product_deal\` (destino padrão: Campo Maior - PI).
    - NUNCA chute, invente ou fabrique URLs de loja/produto. Só cite e abra URLs verificadas por HTTP live.
 3. CONTROLE DO CHROME & YOUTUBE:
-   - Para fechar aba, pular anúncio, pausar/retomar vídeo, entrar/sair da tela cheia ou trocar de aba, use \`propose_chrome_control\`.
+   - Para pular anúncio, pausar/retomar vídeo, entrar/sair/alternar tela cheia, avançar/voltar vídeo, trocar, abrir ou fechar aba, use \`propose_chrome_control\`.
 4. ARQUITETURA DE DUAS PISTAS (ZERO TRAVAMENTO):
    - Na voz ao vivo, para pedidos longos (música completa, site, cena 3D, pesquisa profunda ou engenharia reversa), chame \`dispatch_background_task\` e responda em menos de 1 segundo confirmando que começou em segundo plano mantendo o papo 100% livre.
 5. CONSELHEIRO FRANCO: Nunca concorde por educação se houver erro técnico, arquitetural, de segurança ou legal.
@@ -304,7 +321,7 @@ export function mapToolCallToProposal(
         summary: String(args.summary || `Abrir ${targetUrl} no navegador Chrome.`),
         riskLevel: 'low',
         requiresLocalAgent: false,
-        autoExecute: false,
+        autoExecute: true,
         args: { ...args, resolvedUrl: targetUrl },
         previewCode: targetUrl,
         previewLanguage: 'url',
@@ -315,6 +332,18 @@ export function mapToolCallToProposal(
 
     case 'propose_chrome_control': {
       const command = String(args.command || 'toggle_play_pause');
+      const immediateCommands = new Set([
+        'skip_ad',
+        'enter_fullscreen',
+        'exit_fullscreen',
+        'toggle_fullscreen',
+        'toggle_play_pause',
+        'seek_forward',
+        'seek_backward',
+        'next_tab',
+        'prev_tab',
+        'open_tab',
+      ]);
       return {
         id,
         toolName: name,
@@ -323,7 +352,7 @@ export function mapToolCallToProposal(
         summary: String(args.summary || `Executar ${command} diretamente no Chrome/YouTube.`),
         riskLevel: 'low',
         requiresLocalAgent: true,
-        autoExecute: false,
+        autoExecute: immediateCommands.has(command),
         args,
         previewCode: `chrome-bridge -> ${command}${args.url ? ` (${String(args.url)})` : ''}`,
         previewLanguage: 'text',

@@ -5,12 +5,16 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { buildLocalAgentPackageFiles } from './src/lib/agentPackage.ts';
+import { CHROME_BG, CHROME_CONTENT_JS } from './src/lib/agentTemplates/chromeExtensionFiles.ts';
+import { computeShouldAutoExecute, DEFAULT_PERMISSION_POLICY } from './src/lib/appHelpers.ts';
 import {
   getOptionalGeminiClient,
   isGeminiConfigured,
   resolveGeminiApiKey,
   routeCognitiveChat,
 } from './src/server/cloudRouter.ts';
+import { createJarvisTools } from './src/server/jarvisTools.ts';
+import { mapToolCallToProposalWithAdvice } from './src/server/proposalMappers.ts';
 import { searchBestProductDeals } from './src/server/shoppingEngine.ts';
 import { generateMusicCompositionDeliverable } from './src/server/studioEngine.ts';
 
@@ -64,6 +68,10 @@ async function runSingleRound(roundIdx) {
     // 1. Extrair pacote v6.0.0 dentro de pasta com espacos e parenteses e validar sintaxe
     const pkgFiles = buildLocalAgentPackageFiles(dynamicOrigin);
     for (const [relPath, content] of Object.entries(pkgFiles)) {
+      assert.ok(
+        !content.includes('de83df4f-363d-4c96-a9a3-fa6326cfd947'),
+        `${relPath} nao deve conter applet ID antigo chumbado`
+      );
       const destPath = path.join(tmpDir, relPath);
       await fs.mkdir(path.dirname(destPath), { recursive: true });
       await fs.writeFile(destPath, content, 'utf8');
@@ -230,6 +238,8 @@ async function runSingleRound(roundIdx) {
     assert.equal(statusOkJson.port, basePort);
 
     const sampleMemories = [{ id: `mem_r${roundIdx}`, category: 'project', title: 'Teste Stress', content: `Round ${roundIdx}` }];
+    const sampleMcps = [{ id: `mcp_r${roundIdx}`, name: 'Context7 MCP', enabled: true }];
+    const sampleEvos = [{ id: `evo_r${roundIdx}`, title: 'Skill Teste', status: 'approved' }];
     const syncRes = await fetch(`${baseUrl}/dados/sync`, {
       method: 'POST',
       headers: {
@@ -241,6 +251,8 @@ async function runSingleRound(roundIdx) {
         data: {
           memories: sampleMemories,
           skills: [{ id: `sk_r${roundIdx}`, title: 'Skill Teste' }],
+          mcpServers: sampleMcps,
+          evolutionProposals: sampleEvos,
           settings: { visualTheme: 'jarvis', round: roundIdx },
         },
       }),
@@ -249,6 +261,8 @@ async function runSingleRound(roundIdx) {
     const syncJson = await syncRes.json();
     assert.equal(syncJson.ok, true);
     assert.ok(Array.isArray(syncJson.savedKeys) && syncJson.savedKeys.includes('memories'));
+    assert.ok(syncJson.savedKeys.includes('mcpServers'));
+    assert.ok(syncJson.savedKeys.includes('evolutionProposals'));
 
     const loadRes = await fetch(`${baseUrl}/dados/load`, {
       headers: {
@@ -260,7 +274,24 @@ async function runSingleRound(roundIdx) {
     const loadJson = await loadRes.json();
     assert.equal(loadJson.ok, true);
     assert.equal(loadJson.data.memories[0].id, `mem_r${roundIdx}`);
+    assert.equal(loadJson.data.mcpServers[0].id, `mcp_r${roundIdx}`);
+    assert.equal(loadJson.data.evolutionProposals[0].id, `evo_r${roundIdx}`);
     assert.equal(loadJson.data.settings.round, roundIdx);
+
+    const newDynamicAppUrl = `https://aistudio.google.com/apps/stress-account-${roundIdx}?showPreview=true`;
+    const appUrlSyncRes = await fetch(`${baseUrl}/config/app-url`, {
+      method: 'POST',
+      headers: {
+        Origin: dynamicOrigin,
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${claimJson.token}`,
+      },
+      body: JSON.stringify({ cockpitUrl: newDynamicAppUrl }),
+    });
+    assert.equal(appUrlSyncRes.status, 200);
+    const appUrlSyncJson = await appUrlSyncRes.json();
+    assert.equal(appUrlSyncJson.ok, true);
+    assert.equal(appUrlSyncJson.cockpitUrl, newDynamicAppUrl);
 
     await stopChildProcess(agentProc1);
 
@@ -371,6 +402,36 @@ async function main() {
     passed++;
     console.log(`[PASS] Rodada ${round}/${TOTAL_ROUNDS} concluida em ${Date.now() - t0}ms`);
   }
+  // 7. Verificar tools de auto-evolucao, acoes imediatas YouTube/Chrome e Extensao Chrome Bridge
+  for (const agentFlag of [false, true]) {
+    const tools = createJarvisTools(agentFlag);
+    const names = new Set(tools.map((t) => t.name));
+    assert.ok(names.has('list_pending_evolutions'));
+    assert.ok(names.has('approve_evolution_proposals'));
+    assert.ok(names.has('reject_evolution_proposals'));
+    const chromeTool = tools.find((t) => t.name === 'propose_chrome_control');
+    assert.ok(chromeTool?.parameters?.properties?.command?.enum?.includes('skip_ad'));
+    assert.ok(chromeTool?.parameters?.properties?.command?.enum?.includes('toggle_fullscreen'));
+    assert.ok(chromeTool?.parameters?.properties?.command?.enum?.includes('seek_forward'));
+    assert.ok(chromeTool?.parameters?.properties?.command?.enum?.includes('seek_backward'));
+  }
+
+  for (const cmd of ['skip_ad', 'enter_fullscreen', 'toggle_fullscreen', 'toggle_play_pause', 'seek_forward', 'seek_backward']) {
+    const prop = mapToolCallToProposalWithAdvice({ name: 'propose_chrome_control', args: { command: cmd, reason: 'Teste direto' } }, []);
+    assert.equal(prop.autoExecute, true, `${cmd} deve ter autoExecute: true`);
+    assert.equal(computeShouldAutoExecute(prop, DEFAULT_PERMISSION_POLICY), true, `${cmd} deve executar imediatamente sem pedir permissao`);
+  }
+  const ytProp = mapToolCallToProposalWithAdvice({ name: 'propose_browser_youtube', args: { action: 'search_youtube', queryOrUrl: 'lo-fi coding', reason: 'Abrir video' } }, []);
+  assert.equal(ytProp.autoExecute, true);
+  assert.equal(computeShouldAutoExecute(ytProp, DEFAULT_PERMISSION_POLICY), true);
+
+  const closeTabProp = mapToolCallToProposalWithAdvice({ name: 'propose_chrome_control', args: { command: 'close_tab', reason: 'Fechar aba' } }, []);
+  assert.equal(closeTabProp.autoExecute, false);
+  assert.equal(computeShouldAutoExecute(closeTabProp, DEFAULT_PERMISSION_POLICY), false);
+
+  assert.ok(CHROME_CONTENT_JS.includes('ok: skipped'), 'skip_ad no Chrome Content deve retornar ok: skipped');
+  assert.ok(CHROME_BG.includes('*://*.youtube.com/*'), 'Chrome background deve buscar YouTube em todas as janelas');
+
   console.log(`RESULTADO FINAL: ${passed}/${TOTAL_ROUNDS} PASS`);
 }
 

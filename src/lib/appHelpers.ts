@@ -36,7 +36,34 @@ export const DEFAULT_PERMISSION_POLICY: PermissionPolicy = {
   confirmMcpTools: true,
 };
 
+export const IMMEDIATE_CHROME_COMMANDS = new Set([
+  'skip_ad',
+  'enter_fullscreen',
+  'exit_fullscreen',
+  'toggle_fullscreen',
+  'toggle_play_pause',
+  'seek_forward',
+  'seek_backward',
+  'next_tab',
+  'prev_tab',
+  'open_tab',
+]);
+
+export function isImmediateMediaOrBrowserAction(action: ProposedAction): boolean {
+  if (action.category === 'browser' && action.toolName === 'propose_browser_youtube') {
+    return true;
+  }
+  if (action.category === 'chrome_control') {
+    const cmd = String(action.args?.command || '').trim();
+    return IMMEDIATE_CHROME_COMMANDS.has(cmd);
+  }
+  return false;
+}
+
 export function computeShouldAutoExecute(action: ProposedAction, pol: PermissionPolicy): boolean {
+  if (isImmediateMediaOrBrowserAction(action)) {
+    return true;
+  }
   if (action.toolName === 'scan_pc_drives' || action.toolName === 'propose_system_settings') {
     return !pol.confirmSystemOptimization;
   }

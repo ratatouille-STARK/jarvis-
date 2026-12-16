@@ -30,6 +30,7 @@ import { searchBestProductDeals } from './shoppingEngine.ts';
 import { CHAT_TOOLS, LIVE_TOOLS } from './jarvisTools.ts';
 import {
   type ActiveMcpSummary,
+  type ChatHistoryInput,
   buildReminderFromArgs,
   buildStudioDeliverableFromArgs,
   buildSystemInstruction,
@@ -37,6 +38,21 @@ import {
   mapToolCallToMission,
   mapToolCallToProposalWithAdvice,
 } from './proposalMappers.ts';
+
+interface PendingEvolutionItem {
+  id: string;
+  title: string;
+  sector?: string;
+  category?: string;
+  repoFullName?: string;
+  whatItDoes?: string;
+  howItImprovesJarvis?: string;
+  ramEstimateMb?: number;
+  compatibility8Gb?: string;
+  realRisks?: string;
+  installMethod?: string;
+  status?: string;
+}
 
 function getSilenceDurationMs(vadSensitivity?: string): number {
   if (vadSensitivity === 'fast') return 650;
@@ -85,7 +101,21 @@ export function registerLiveVoiceWs(server: http.Server): void {
     let latestPreferredFamily: PreferredOpenFamily = 'auto';
     let latestCrossReview = true;
     let latestRankings: ModelCategoryRanking[] = [];
+    let pendingEvolutionsCache: PendingEvolutionItem[] = [];
+    let recentDialogueCache: ChatHistoryInput[] = [];
     const jobUnsubs: Array<() => void> = [];
+    const pendingEvolutionRequests = new Map<
+      string,
+      (result: {
+        ok: boolean;
+        error?: string;
+        integratedTitles?: string[];
+        rejectedTitles?: string[];
+        remainingPendingCount?: number;
+        localAgentSaved?: boolean;
+      }) => void
+    >();
+    const actionExecutionWaiters = new Map<string, (res: { ok: boolean; output?: string }) => void>();
 
     const sendSafe = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
@@ -116,10 +146,20 @@ export function registerLiveVoiceWs(server: http.Server): void {
           defaultMissionCycles?: number;
           activeMcpTools?: ActiveMcpSummary[];
           pendingEvolutionsSummary?: string;
+          pendingEvolutionsList?: PendingEvolutionItem[];
           pendingActionsSummary?: string;
+          recentDialogue?: ChatHistoryInput[];
           actionTitle?: string;
           decision?: string;
           output?: string;
+          requestId?: string;
+          ok?: boolean;
+          error?: string;
+          integratedTitles?: string[];
+          rejectedTitles?: string[];
+          remainingPendingCount?: number;
+          localAgentSaved?: boolean;
+          actionId?: string;
         };
 
         if (msg.type === 'init') {
@@ -144,6 +184,8 @@ export function registerLiveVoiceWs(server: http.Server): void {
           latestPreferredFamily = msg.preferredOpenFamily || 'auto';
           latestCrossReview = msg.crossReviewEnabled !== false;
           latestRankings = Array.isArray(msg.modelRankings) ? msg.modelRankings : [];
+          pendingEvolutionsCache = Array.isArray(msg.pendingEvolutionsList) ? msg.pendingEvolutionsList : [];
+          recentDialogueCache = Array.isArray(msg.recentDialogue) ? msg.recentDialogue.slice(-15) : [];
 
           const voiceName =
             typeof msg.voiceName === 'string' && msg.voiceName.trim() ? msg.voiceName.trim() : 'Charon';
@@ -161,6 +203,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
             activeMcpTools: activeMcpCache,
             pendingEvolutionsSummary: msg.pendingEvolutionsSummary,
             pendingActionsSummary: msg.pendingActionsSummary,
+            recentDialogue: recentDialogueCache,
             isLiveVoice: true,
           });
 
@@ -535,6 +578,89 @@ export function registerLiveVoiceWs(server: http.Server): void {
                             },
                           });
                         }
+                      } else if (fc.name === 'list_pending_evolutions') {
+                        const pendingOnly = pendingEvolutionsCache.filter((p) => !p.status || p.status === 'pending');
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: true,
+                            count: pendingOnly.length,
+                            proposals: pendingOnly.map((p) => ({
+                              id: p.id,
+                              title: p.title,
+                              category: p.category,
+                              sector: p.sector,
+                              whatItDoes: p.whatItDoes,
+                              howItImprovesJarvis: p.howItImprovesJarvis,
+                              ramEstimateMb: p.ramEstimateMb,
+                              compatibility8Gb: p.compatibility8Gb,
+                              realRisks: p.realRisks,
+                              installMethod: p.installMethod,
+                            })),
+                            instruction:
+                              pendingOnly.length > 0
+                                ? 'Apresente TODAS as propostas acima sem omitir nenhuma, citando para cada uma: Nome, o que faz na prática, consumo de RAM/CPU (0 MB ocioso sob demanda) e riscos/permissões.'
+                                : 'Não há propostas pendentes na fila no momento.',
+                          },
+                        });
+                      } else if (
+                        fc.name === 'approve_evolution_proposals' ||
+                        fc.name === 'reject_evolution_proposals'
+                      ) {
+                        const mode = fc.name === 'approve_evolution_proposals' ? 'approve' : 'reject';
+                        const requestId = `evo_req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                        const proposalIds = Array.isArray(args.proposalIds)
+                          ? args.proposalIds.map((x) => String(x)).filter(Boolean)
+                          : [];
+                        const applyAll = Boolean(args.approveAll || args.rejectAll);
+                        const result = await new Promise<{
+                          ok: boolean;
+                          error?: string;
+                          integratedTitles?: string[];
+                          rejectedTitles?: string[];
+                          remainingPendingCount?: number;
+                          localAgentSaved?: boolean;
+                        }>((resolve) => {
+                          const timer = setTimeout(() => {
+                            pendingEvolutionRequests.delete(requestId);
+                            resolve({
+                              ok: false,
+                              error: 'Tempo esgotado aguardando confirmação real de gravação no cliente.',
+                            });
+                          }, 22_000);
+                          pendingEvolutionRequests.set(requestId, (resPayload) => {
+                            clearTimeout(timer);
+                            resolve(resPayload);
+                          });
+                          sendSafe({
+                            type: 'evolution_decision_request',
+                            requestId,
+                            mode,
+                            proposalIds,
+                            applyAll,
+                          });
+                        });
+                        if (result.ok) {
+                          const actedSet = new Set(proposalIds);
+                          pendingEvolutionsCache = applyAll
+                            ? []
+                            : pendingEvolutionsCache.filter((p) => !actedSet.has(p.id));
+                        }
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: result.ok,
+                            ...(result.integratedTitles ? { integratedTitles: result.integratedTitles } : {}),
+                            ...(result.rejectedTitles ? { rejectedTitles: result.rejectedTitles } : {}),
+                            ...(typeof result.remainingPendingCount === 'number'
+                              ? { remainingPendingCount: result.remainingPendingCount }
+                              : {}),
+                            localAgentSaved: Boolean(result.localAgentSaved),
+                            ...(result.error ? { error: result.error } : {}),
+                          },
+                        });
                       } else {
                         const rawProposal = mapToolCallToProposalWithAdvice(
                           { id: fc.id, name: fc.name, args },
@@ -542,23 +668,63 @@ export function registerLiveVoiceWs(server: http.Server): void {
                           latestTelemetryCache
                         );
                         const [proposal] = await enrichProposedActionsWithYouTube([rawProposal]);
-                        sendSafe({
-                          type: 'proposed_action',
-                          action: proposal,
-                        });
-                        responses.push({
-                          id: fc.id,
-                          name: fc.name,
-                          response: {
-                            queued: true,
-                            autoExecute: Boolean(proposal.autoExecute),
-                            title: proposal.title,
-                            summary: proposal.summary,
-                            message: proposal.autoExecute
-                              ? 'Ação liberada pela política automática configurada pelo operador.'
-                              : 'Ação enviada para Concessão. Explique por voz O QUÊ você vai fazer e POR QUE vai fazer antes de agir, e pergunte: "Senhor, você permite esta ação?"',
-                          },
-                        });
+                        const shouldAwaitImmediateExec =
+                          Boolean(proposal.autoExecute) &&
+                          (proposal.category === 'chrome_control' || proposal.category === 'browser');
+
+                        if (shouldAwaitImmediateExec) {
+                          const execRes = await new Promise<{ ok: boolean; output?: string }>((resolve) => {
+                            const timer = setTimeout(() => {
+                              actionExecutionWaiters.delete(proposal.id);
+                              resolve({
+                                ok: false,
+                                output: 'Tempo esgotado tentando acionar o Chrome/YouTube.',
+                              });
+                            }, 9_500);
+                            actionExecutionWaiters.set(proposal.id, (ackPayload) => {
+                              clearTimeout(timer);
+                              resolve(ackPayload);
+                            });
+                            sendSafe({
+                              type: 'proposed_action',
+                              action: proposal,
+                              awaitActionId: proposal.id,
+                            });
+                          });
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: execRes.ok,
+                              executed: execRes.ok,
+                              autoExecute: true,
+                              title: proposal.title,
+                              output:
+                                execRes.output ||
+                                (execRes.ok
+                                  ? 'Executado diretamente no Chrome/YouTube.'
+                                  : 'Não foi possível executar no Chrome/YouTube.'),
+                            },
+                          });
+                        } else {
+                          sendSafe({
+                            type: 'proposed_action',
+                            action: proposal,
+                          });
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              queued: true,
+                              autoExecute: Boolean(proposal.autoExecute),
+                              title: proposal.title,
+                              summary: proposal.summary,
+                              message: proposal.autoExecute
+                                ? 'Ação liberada pela política automática configurada pelo operador.'
+                                : 'Ação enviada para Concessão. Explique por voz O QUÊ você vai fazer e POR QUE vai fazer antes de agir, e pergunte: "Senhor, você permite esta ação?"',
+                            },
+                          });
+                        }
                       }
                     }
                     liveSession?.sendToolResponse({ functionResponses: responses });
@@ -579,6 +745,35 @@ export function registerLiveVoiceWs(server: http.Server): void {
               },
             },
           });
+          return;
+        }
+
+        if (msg.type === 'evolution_decision_result' && msg.requestId) {
+          const resolver = pendingEvolutionRequests.get(msg.requestId);
+          if (resolver) {
+            pendingEvolutionRequests.delete(msg.requestId);
+            resolver({
+              ok: Boolean(msg.ok),
+              error: msg.error,
+              integratedTitles: Array.isArray(msg.integratedTitles) ? msg.integratedTitles : undefined,
+              rejectedTitles: Array.isArray(msg.rejectedTitles) ? msg.rejectedTitles : undefined,
+              remainingPendingCount:
+                typeof msg.remainingPendingCount === 'number' ? msg.remainingPendingCount : undefined,
+              localAgentSaved: Boolean(msg.localAgentSaved),
+            });
+          }
+          return;
+        }
+
+        if (msg.type === 'action_execution_ack' && msg.actionId) {
+          const resolver = actionExecutionWaiters.get(msg.actionId);
+          if (resolver) {
+            actionExecutionWaiters.delete(msg.actionId);
+            resolver({
+              ok: Boolean(msg.ok),
+              output: typeof msg.output === 'string' ? msg.output : undefined,
+            });
+          }
           return;
         }
 
@@ -628,6 +823,12 @@ export function registerLiveVoiceWs(server: http.Server): void {
           if (msg.systemTelemetry !== undefined) {
             latestTelemetryCache = msg.systemTelemetry ?? null;
           }
+          if (Array.isArray(msg.pendingEvolutionsList)) {
+            pendingEvolutionsCache = msg.pendingEvolutionsList;
+          }
+          if (Array.isArray(msg.recentDialogue)) {
+            recentDialogueCache = msg.recentDialogue.slice(-15);
+          }
           liveSession.sendContextUpdate({
             systemInstruction: buildSystemInstruction({
               agentConnected: Boolean(msg.agentConnected),
@@ -641,6 +842,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
               activeMcpTools: activeMcpCache,
               pendingEvolutionsSummary: msg.pendingEvolutionsSummary,
               pendingActionsSummary: msg.pendingActionsSummary,
+              recentDialogue: recentDialogueCache,
               isLiveVoice: true,
             }),
           });
@@ -653,6 +855,14 @@ export function registerLiveVoiceWs(server: http.Server): void {
 
     clientWs.on('close', () => {
       isClosing = true;
+      for (const [, resolve] of pendingEvolutionRequests) {
+        resolve({ ok: false, error: 'Conexão encerrada.' });
+      }
+      pendingEvolutionRequests.clear();
+      for (const [, resolve] of actionExecutionWaiters) {
+        resolve({ ok: false, output: 'Conexão encerrada.' });
+      }
+      actionExecutionWaiters.clear();
       for (const unsub of jobUnsubs) {
         try {
           unsub();

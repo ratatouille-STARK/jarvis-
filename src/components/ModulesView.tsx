@@ -16,6 +16,7 @@ import type { McpServerConfig, McpToolSchema } from '../types/jarvis';
 
 interface ModulesViewProps {
   mcpServers: McpServerConfig[];
+  activeMcpIds?: string[];
   agentConnected: boolean;
   agentUrl: string;
   agentToken: string;
@@ -169,6 +170,7 @@ const MODULE_CATEGORIES: Array<NativeModuleSpec['category']> = [
 
 export function ModulesView({
   mcpServers,
+  activeMcpIds = [],
   agentConnected,
   agentUrl,
   agentToken,
@@ -230,6 +232,7 @@ export function ModulesView({
       {section === 'mcp' ? (
         <McpHubView
           mcpServers={mcpServers}
+          activeMcpIds={activeMcpIds}
           agentConnected={agentConnected}
           agentUrl={agentUrl}
           agentToken={agentToken}

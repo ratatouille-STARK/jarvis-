@@ -43,7 +43,7 @@ export function createJarvisTools(forLive: boolean): FunctionDeclaration[] {
     {
       name: 'propose_browser_youtube',
       description:
-        'Abre o navegador Chrome do usuário em um vídeo exato do YouTube (título/episódio específico) ou acessa uma URL específica — executa direto sem burocracia.',
+        'Abre imediatamente no navegador Chrome do usuário um vídeo exato do YouTube ou URL específica. Execução IMEDIATA para comandos diretos do usuário — NUNCA pergunte permissão extra antes de abrir.',
       ...nb,
       parameters: {
         type: Type.OBJECT,
@@ -75,7 +75,7 @@ export function createJarvisTools(forLive: boolean): FunctionDeclaration[] {
     {
       name: 'propose_chrome_control',
       description:
-        'Controla diretamente o navegador Chrome/YouTube do usuário sem burocracia: fechar aba atual, pular anúncio do YouTube, pausar/retomar vídeo, sair ou entrar em tela cheia, trocar de aba ou abrir nova aba.',
+        'Executa IMEDIATAMENTE comandos diretos do operador no Chrome/YouTube (pular anúncio, entrar/sair/alternar tela cheia, pausar/retomar vídeo, avançar/voltar vídeo, trocar aba ou abrir nova aba). Para controle de mídia/abas solicitado pelo operador, executa na hora SEM perguntar "você permite esta ação?".',
       ...nb,
       parameters: {
         type: Type.OBJECT,
@@ -83,11 +83,15 @@ export function createJarvisTools(forLive: boolean): FunctionDeclaration[] {
           command: {
             type: Type.STRING,
             description:
-              "Comando exato: 'close_tab', 'skip_ad', 'toggle_play_pause', 'exit_fullscreen', 'enter_fullscreen', 'next_tab', 'prev_tab' ou 'open_tab'.",
+              "Comando exato: 'skip_ad', 'enter_fullscreen', 'exit_fullscreen', 'toggle_fullscreen', 'toggle_play_pause', 'seek_forward', 'seek_backward', 'next_tab', 'prev_tab', 'open_tab' ou 'close_tab'.",
           },
           url: {
             type: Type.STRING,
             description: 'URL https:// opcional quando command for open_tab.',
+          },
+          seconds: {
+            type: Type.NUMBER,
+            description: 'Quantidade de segundos para avançar ou voltar quando command for seek_forward/seek_backward (padrão 10).',
           },
           summary: {
             type: Type.STRING,
@@ -650,6 +654,61 @@ export function createJarvisTools(forLive: boolean): FunctionDeclaration[] {
           },
         },
         required: ['query'],
+      },
+    },
+    {
+      name: 'list_pending_evolutions',
+      description:
+        'Consulta em tempo real a fila REAL de propostas de auto-evolução/melhorias e MCPs pendentes antes de responder contagens ou apresentar opções ao usuário. Nunca invente números sem chamar esta ferramenta ou conferir a fila atual.',
+      ...nb,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          reason: {
+            type: Type.STRING,
+            description: 'Motivo da consulta (ex: usuario pediu para listar todas as melhorias pendentes).',
+          },
+        },
+      },
+    },
+    {
+      name: 'approve_evolution_proposals',
+      description:
+        'Aprova, instala e integra REALMENTE uma ou mais propostas de auto-evolução/MCPs na conta (estado, Firestore, Skills/Memórias e pasta dados/ do Agente Local). NUNCA diga que integrou ou aprovou antes de chamar esta ferramenta e receber ok: true.',
+      ...nb,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          proposalIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Lista exata dos IDs das propostas pendentes que o operador autorizou integrar.',
+          },
+          approveAll: {
+            type: Type.BOOLEAN,
+            description: 'Se true, aprova e integra TODAS as propostas atualmente pendentes na fila.',
+          },
+        },
+      },
+    },
+    {
+      name: 'reject_evolution_proposals',
+      description:
+        'Descarta/recusa propostas específicas ou todas as propostas pendentes da fila de auto-evolução quando o operador recusar.',
+      ...nb,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          proposalIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'IDs das propostas a descartar.',
+          },
+          rejectAll: {
+            type: Type.BOOLEAN,
+            description: 'Se true, descarta todas as propostas pendentes.',
+          },
+        },
       },
     },
   ];

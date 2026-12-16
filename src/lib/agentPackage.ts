@@ -1,8 +1,5 @@
 import JSZip from 'jszip';
 import {
-  AI_STUDIO_APP_URL,
-  detectInitialAiStudioAppUrl,
-  DEV_COCKPIT_ORIGIN,
   isValidAiStudioAppUrl,
   resolveExternalCockpitUrl,
   toWindowsCrlf,
@@ -42,19 +39,23 @@ export function buildLocalAgentPackageFiles(
   cockpitUrl?: string,
   customAiStudioUrl?: string
 ): Record<string, string> {
-  let cockpitOrigin = DEV_COCKPIT_ORIGIN;
+  let cockpitOrigin = 'http://localhost:3000';
+  if (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)) {
+    cockpitOrigin = window.location.origin;
+  }
   if (cockpitUrl && /^https?:\/\//i.test(cockpitUrl)) {
     try {
       const rawParsed = new URL(cockpitUrl.split('#')[0]);
       if (
         rawParsed.hostname.endsWith('.run.app') ||
+        rawParsed.hostname === 'aistudio.google.com' ||
         rawParsed.hostname === 'localhost' ||
         rawParsed.hostname === '127.0.0.1'
       ) {
         cockpitOrigin = rawParsed.origin;
       }
     } catch {
-      cockpitOrigin = DEV_COCKPIT_ORIGIN;
+      // Mantém origin detectada
     }
   }
 
@@ -63,7 +64,7 @@ export function buildLocalAgentPackageFiles(
     : resolveExternalCockpitUrl(cockpitUrl);
 
   const rawFiles: Record<string, string> = {
-    'agent.mjs': buildAgentMjs(cockpitOrigin),
+    'agent.mjs': buildAgentMjs(cockpitOrigin, cleanCockpitUrl),
     'agent-watchdog.mjs': WATCHDOG_MJS,
     'setup-jarvis.mjs': buildSetupJarvisMjs(cleanCockpitUrl, cockpitOrigin),
     'connect-jarvis.mjs': buildConnectJarvisMjs(cleanCockpitUrl),

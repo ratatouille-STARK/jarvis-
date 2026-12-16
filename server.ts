@@ -492,6 +492,20 @@ app.post('/api/jarvis/chat', async (req, res) => {
       defaultMissionCycles?: number;
       activeMcpTools?: ActiveMcpSummary[];
       pendingEvolutionsSummary?: string;
+      evolutionProposals?: Array<{
+        id: string;
+        title: string;
+        sector?: string;
+        category?: string;
+        repoFullName?: string;
+        whatItDoes?: string;
+        howItImprovesJarvis?: string;
+        ramEstimateMb?: number;
+        compatibility8Gb?: string;
+        realRisks?: string;
+        installMethod?: string;
+        status?: string;
+      }>;
       pendingActionsSummary?: string;
       disabledModules?: string[];
     };
@@ -629,6 +643,7 @@ app.post('/api/jarvis/chat', async (req, res) => {
       pendingEvolutionsSummary: body.pendingEvolutionsSummary,
       pendingActionsSummary: body.pendingActionsSummary,
       disabledModules: Array.isArray(body.disabledModules) ? body.disabledModules : [],
+      recentDialogue: sanitizedMessages.slice(-15),
       isLiveVoice: false,
     });
 
@@ -782,17 +797,40 @@ app.post('/api/jarvis/chat', async (req, res) => {
     let shoppingCopyBlock = '';
     const shoppingBestActions: ProposedAction[] = [];
 
-    // Execucao server-side segura de ferramentas read-only / compras verificadas + segunda passada sintetica
+    // Execucao server-side segura de ferramentas read-only / compras verificadas / fila real de evolucoes + segunda passada
     const inspectionCalls = routed.functionCalls.filter(
       (fc) =>
         fc.name === 'inspect_target_url' ||
         fc.name === 'analyze_hype_radar' ||
-        fc.name === 'search_best_product_deal'
+        fc.name === 'search_best_product_deal' ||
+        fc.name === 'list_pending_evolutions'
     );
+    const pendingEvolutionList = Array.isArray(body.evolutionProposals)
+      ? body.evolutionProposals.filter((p) => !p.status || p.status === 'pending')
+      : [];
     if (inspectionCalls.length > 0) {
-      for (const fc of inspectionCalls.slice(0, 2)) {
+      for (const fc of inspectionCalls.slice(0, 3)) {
         const args = (fc.args ?? {}) as Record<string, unknown>;
-        if (fc.name === 'search_best_product_deal' && args.query) {
+        if (fc.name === 'list_pending_evolutions') {
+          if (pendingEvolutionList.length === 0) {
+            extraServerNotes.push(
+              '=== FILA REAL DE AUTO-EVOLUÇÃO (VERIFICADA AGORA) ===\nTotal pendente: 0 propostas.'
+            );
+          } else {
+            extraServerNotes.push(
+              `=== FILA REAL DE AUTO-EVOLUÇÃO (${pendingEvolutionList.length} PROPOSTAS PENDENTES) ===\n` +
+                pendingEvolutionList
+                  .map(
+                    (p, idx) =>
+                      `${idx + 1}. [ID: ${p.id}] ${p.title} (${p.category || 'tool'} · setor: ${p.sector || 'geral'})\n` +
+                      `   - O que faz na prática: ${p.whatItDoes || p.howItImprovesJarvis || '-'}\n` +
+                      `   - RAM/CPU estimada: ~${p.ramEstimateMb ?? 0} MB (${p.compatibility8Gb || 'safe'}) · MCPs aprovados rodam sob demanda (0 MB ociosos)\n` +
+                      `   - Riscos/Permissões: ${p.realRisks || 'Escopo controlado'} · Método: ${p.installMethod || 'skill'}`
+                  )
+                  .join('\n')
+            );
+          }
+        } else if (fc.name === 'search_best_product_deal' && args.query) {
           try {
             const dealRes = await searchBestProductDeals({
               geminiClient: getOptionalGeminiClient(),
@@ -878,7 +916,7 @@ app.post('/api/jarvis/chat', async (req, res) => {
           ...messagesForRouter,
           {
             role: 'user',
-            text: `DADOS REAIS VERIFICADOS PELAS FERRAMENTAS DO SERVIDOR:\n\n${extraServerNotes.join('\n\n')}\n\nSintetize a resposta objetiva em português brasileiro citando APENAS os links HTTP verificados acima (nunca invente outras URLs) e mantendo transparência total.`,
+            text: `DADOS REAIS VERIFICADOS PELAS FERRAMENTAS DO SERVIDOR:\n\n${extraServerNotes.join('\n\n')}\n\nSintetize a resposta objetiva em português brasileiro citando APENAS os dados/links reais acima (se listou melhorias, apresente TODAS com Nome, O que faz, RAM/CPU e Riscos/Permissões, sem omitir nenhuma e sem afirmar que já integrou nada).`,
           },
         ];
         routed = await routeCognitiveChat({
@@ -905,6 +943,11 @@ app.post('/api/jarvis/chat', async (req, res) => {
       sourceUrl?: string;
     }> = [];
     const remindersToSave: Array<ReturnType<typeof buildReminderFromArgs>> = [];
+    const evolutionDecisionsToApply: Array<{
+      mode: 'approve' | 'reject';
+      proposalIds: string[];
+      applyAll: boolean;
+    }> = [];
     let studioDeliverable: StudioDeliverable | undefined;
 
     for (const fc of routed.functionCalls) {
@@ -925,9 +968,21 @@ app.post('/api/jarvis/chat', async (req, res) => {
           mapToolCallToMission(fc, body.defaultMissionCycles, body.systemTelemetry)
         );
       } else if (
+        fc.name === 'approve_evolution_proposals' ||
+        fc.name === 'reject_evolution_proposals'
+      ) {
+        evolutionDecisionsToApply.push({
+          mode: fc.name === 'approve_evolution_proposals' ? 'approve' : 'reject',
+          proposalIds: Array.isArray(args.proposalIds)
+            ? args.proposalIds.map((x) => String(x)).filter(Boolean)
+            : [],
+          applyAll: Boolean(args.approveAll || args.rejectAll),
+        });
+      } else if (
         fc.name !== 'inspect_target_url' &&
         fc.name !== 'analyze_hype_radar' &&
-        fc.name !== 'search_best_product_deal'
+        fc.name !== 'search_best_product_deal' &&
+        fc.name !== 'list_pending_evolutions'
       ) {
         rawActions.push(
           mapToolCallToProposalWithAdvice(fc, activeMcps, body.systemTelemetry)
@@ -962,7 +1017,9 @@ app.post('/api/jarvis/chat', async (req, res) => {
     }
 
     let replyText = sanitizeCleanDeliverableText(routed.replyText);
-    if (!replyText && studioDeliverable) {
+    if (evolutionDecisionsToApply.length > 0) {
+      replyText = 'Aplicando e gravando decisões de auto-evolução na nuvem e no Agente Local...';
+    } else if (!replyText && studioDeliverable) {
       replyText = `Entregável "${studioDeliverable.title}" pronto no Estúdio Visual: ${studioDeliverable.summary}`;
     } else if (!replyText && remindersToSave.length > 0) {
       const r = remindersToSave[0];
@@ -973,7 +1030,7 @@ app.post('/api/jarvis/chat', async (req, res) => {
       const hasPendingConcession = proposedActions.some((a) => !a.autoExecute);
       replyText = hasPendingConcession
         ? `Vou executar "${proposedActions[0].title}" porque: ${proposedActions[0].summary}. Enviei para a Fila de Concessão — senhor, você permite esta ação?`
-        : `Executando "${proposedActions[0].title}" direto agora conforme sua política automática.`;
+        : `Executando "${proposedActions[0].title}" direto agora.`;
     } else if (!replyText && memoriesToSave.length > 0) {
       replyText = `Registrado no Cérebro: ${memoriesToSave[0].title}.`;
     } else if (!replyText) {
@@ -999,6 +1056,7 @@ app.post('/api/jarvis/chat', async (req, res) => {
       proposedMissions,
       memoriesToSave,
       remindersToSave,
+      evolutionDecisionsToApply,
       copyBlocks,
       shoppingDeals,
       studioDeliverable: studioDeliverable || null,

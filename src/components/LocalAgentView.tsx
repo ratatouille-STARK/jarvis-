@@ -230,7 +230,7 @@ export function LocalAgentView({
             <div>
               <div className="flex items-center justify-between gap-2">
                 <label className="block text-xs font-medium text-slate-300">
-                  URL do App no AI Studio (p/ atalho Jarvis Central)
+                  URL Atual do App (p/ sincronizar atalho Jarvis Central)
                 </label>
                 {onSyncAiStudioAppUrl && agentStatus.connected && (
                   <button
@@ -247,7 +247,7 @@ export function LocalAgentView({
                 type="text"
                 value={aiStudioAppUrl}
                 onChange={(e) => onChangeAiStudioAppUrl(e.target.value)}
-                placeholder="https://aistudio.google.com/apps/..."
+                placeholder="https://aistudio.google.com/apps/... ou https://*.run.app"
                 className="mt-1.5 w-full rounded-lg border border-white/[0.08] bg-[#0D121D] px-3.5 py-2 font-mono text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none"
               />
             </div>

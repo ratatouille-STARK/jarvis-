@@ -1,12 +1,13 @@
-import {
-  AI_STUDIO_APP_URL,
-  DEV_COCKPIT_ORIGIN,
-  PRE_COCKPIT_ORIGIN,
-  resolveExternalCockpitUrl,
-} from './constants.ts';
+import { resolveExternalCockpitUrl } from './constants.ts';
 
 export function buildSetupJarvisMjs(cockpitUrl: string, cockpitOrigin: string): string {
   const cleanUrl = resolveExternalCockpitUrl(cockpitUrl);
+  let cleanOrigin = '';
+  try {
+    cleanOrigin = cockpitOrigin ? new URL(cockpitOrigin).origin : '';
+  } catch {
+    cleanOrigin = '';
+  }
   return `import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -49,13 +50,13 @@ for (const candidate of [
 const config = {
   cockpitUrl: ${JSON.stringify(cleanUrl)},
   allowedOrigins: Array.from(
-    new Set([
-      ${JSON.stringify(DEV_COCKPIT_ORIGIN)},
-      ${JSON.stringify(PRE_COCKPIT_ORIGIN)},
-      ${JSON.stringify(cockpitOrigin)},
-      'http://localhost:3000',
-      'http://127.0.0.1:3000',
-    ])
+    new Set(
+      [
+        ${JSON.stringify(cleanOrigin)},
+        'http://localhost:3000',
+        'http://127.0.0.1:3000',
+      ].filter(Boolean)
+    )
   ),
   wakeEnabled: true,
   bootVoiceEnabled: true,
@@ -589,8 +590,7 @@ async function main() {
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, '.jarvis-agent-config.json'), 'utf8'));
     if (cfg && typeof cfg.cockpitUrl === 'string' && /^https?:\\/\\//i.test(cfg.cockpitUrl)) {
-      const parsed = new URL(cfg.cockpitUrl);
-      cockpitUrl = parsed.hostname.endsWith('.run.app') ? ${JSON.stringify(AI_STUDIO_APP_URL)} : cfg.cockpitUrl;
+      cockpitUrl = cfg.cockpitUrl.trim().split('#')[0];
     }
   } catch {}
 

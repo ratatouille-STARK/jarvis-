@@ -1,11 +1,6 @@
-import {
-  AI_STUDIO_APP_URL,
-  DEFAULT_COCKPIT_URL,
-  DEV_COCKPIT_ORIGIN,
-  PRE_COCKPIT_ORIGIN,
-} from './constants.ts';
-
-export function buildAgentMjs(cockpitOriginHint: string): string {
+export function buildAgentMjs(cockpitOriginHint: string, cockpitUrlHint = ''): string {
+  const safeOriginHint = String(cockpitOriginHint || '').trim();
+  const safeCockpitUrlHint = String(cockpitUrlHint || '').trim();
   return `import http from 'node:http';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
@@ -28,7 +23,16 @@ const STRICT_PORT = process.env.JARVIS_STRICT_PORT === '1';
 const TOKEN_FILE = path.join(__dirname, '.jarvis-token');
 const ACTIVE_PORT_FILE = path.join(__dirname, '.jarvis-active-port');
 const DADOS_DIR = path.join(__dirname, 'dados');
-const DADOS_ALLOWED_KEYS = ['memories', 'skills', 'episodes', 'permissions', 'history', 'settings'];
+const DADOS_ALLOWED_KEYS = [
+  'memories',
+  'skills',
+  'episodes',
+  'permissions',
+  'history',
+  'settings',
+  'mcpServers',
+  'evolutionProposals',
+];
 const CONFIG_FILE = path.join(os.homedir(), '.jarvis-agent-config.json');
 const LOCAL_CONFIG_FILE = path.join(__dirname, '.jarvis-agent-config.json');
 const BOOT_LOCK_FILE = path.join(os.tmpdir(), 'jarvis_boot_greeted.lock');
@@ -43,19 +47,19 @@ const AGENT_DIR_HASH = crypto
 
 let activePort = PRIMARY_PORT;
 
-const DEFAULT_ALLOWED_ORIGINS = new Set([
-  '${DEV_COCKPIT_ORIGIN}',
-  '${PRE_COCKPIT_ORIGIN}',
-  '${cockpitOriginHint}',
-  'http://localhost:3000',
-  'http://127.0.0.1:3000',
-  'https://localhost:3000',
-  'http://localhost:4173',
-  'http://127.0.0.1:4173',
-]);
+const DEFAULT_ALLOWED_ORIGINS = new Set(
+  [
+    ${JSON.stringify(safeOriginHint)},
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    'https://localhost:3000',
+    'http://localhost:4173',
+    'http://127.0.0.1:4173',
+  ].filter(Boolean)
+);
 
 let runtimeConfig = {
-  cockpitUrl: '${DEFAULT_COCKPIT_URL}',
+  cockpitUrl: ${JSON.stringify(safeCockpitUrlHint)},
   allowedOrigins: Array.from(DEFAULT_ALLOWED_ORIGINS),
   wakeEnabled: true,
   bootVoiceEnabled: true,
@@ -106,13 +110,14 @@ async function dispatchChromeCommand(command, extraArgs = {}) {
       id,
       command,
       url: extraArgs.url ? String(extraArgs.url) : undefined,
+      seconds: typeof extraArgs.seconds === 'number' ? Number(extraArgs.seconds) : undefined,
       createdAt: Date.now(),
     });
     const ackRes = await new Promise((resolve) => {
       const timer = setTimeout(() => {
         chromeAckWaiters.delete(id);
         resolve(null);
-      }, 4500);
+      }, 5000);
       chromeAckWaiters.set(id, (payload) => {
         clearTimeout(timer);
         chromeAckWaiters.delete(id);
@@ -122,6 +127,9 @@ async function dispatchChromeCommand(command, extraArgs = {}) {
     if (ackRes && ackRes.ok) {
       return { message: ackRes.message || ('Comando Chrome "' + command + '" executado via Extensão Bridge.') };
     }
+    if (ackRes && ackRes.ok === false) {
+      throw new Error(ackRes.message || ('Falha ao executar "' + command + '" no Chrome.'));
+    }
   }
 
   // Fallback real via Windows / navegador quando a extensao Chrome nao esta carregada
@@ -129,12 +137,20 @@ async function dispatchChromeCommand(command, extraArgs = {}) {
     const opened = await openUrlInBrowser(String(extraArgs.url));
     return { message: 'Guia aberta no navegador: ' + opened };
   }
+  if (command === 'skip_ad') {
+    throw new Error(
+      'Extensão Jarvis Chrome Bridge offline/não carregada — não foi possível confirmar botão de pular anúncio no YouTube.'
+    );
+  }
   if (process.platform === 'win32') {
     const sendMap = {
       close_tab: '^w',
       exit_fullscreen: '{ESC}',
       enter_fullscreen: 'f',
+      toggle_fullscreen: 'f',
       toggle_play_pause: 'k',
+      seek_forward: 'l',
+      seek_backward: 'j',
       next_tab: '^{TAB}',
       prev_tab: '^+{TAB}',
       reopen_tab: '^+t',
@@ -143,17 +159,15 @@ async function dispatchChromeCommand(command, extraArgs = {}) {
     const keys = sendMap[command];
     if (keys) {
       const ps = \`
+$ws = New-Object -ComObject WScript.Shell
+$proc = Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($proc) { [void]$ws.AppActivate($proc.Id); Start-Sleep -Milliseconds 140 }
 Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.SendKeys]::SendWait('\${keys}')
 \`;
       await runPowerShellEncoded(ps);
       return {
-        message: 'Atalho do navegador (' + command + ') enviado ao Windows. Para controle silencioso de segundo plano e auto-pular anúncios no YouTube, carregue a pasta chrome-extension em chrome://extensions.',
-      };
-    }
-    if (command === 'skip_ad') {
-      return {
-        message: 'Para pular anúncios do YouTube automaticamente pelo DOM, carregue a pasta chrome-extension em chrome://extensions (Modo do Desenvolvedor) — bridge-config.js já foi pré-pareado pelo instalador.',
+        message: 'Atalho "' + command + '" enviado para a janela do Chrome.',
       };
     }
   }
@@ -176,6 +190,7 @@ function isSafeAiStudioOrLocalCockpitUrl(raw) {
   try {
     const u = new URL(String(raw || '').split('#')[0].trim());
     if (u.hostname === 'aistudio.google.com' && u.pathname.startsWith('/apps/')) return true;
+    if (u.protocol === 'https:' && u.hostname.endsWith('.run.app')) return true;
     if ((u.hostname === 'localhost' || u.hostname === '127.0.0.1') && (u.protocol === 'http:' || u.protocol === 'https:')) {
       return true;
     }
@@ -203,20 +218,14 @@ async function loadRuntimeConfig() {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         if (typeof parsed.cockpitUrl === 'string' && /^https?:\\/\\//i.test(parsed.cockpitUrl)) {
-          let nextUrl = parsed.cockpitUrl.trim();
+          const nextUrl = parsed.cockpitUrl.trim().split('#')[0];
           try {
             const parsedUrl = new URL(nextUrl);
-            if (parsedUrl.hostname.endsWith('.run.app')) {
-              nextUrl = '${AI_STUDIO_APP_URL}';
-            }
             DEFAULT_ALLOWED_ORIGINS.add(parsedUrl.origin);
           } catch {
             // Ignora
           }
           runtimeConfig.cockpitUrl = nextUrl;
-          try {
-            DEFAULT_ALLOWED_ORIGINS.add(new URL(nextUrl).origin);
-          } catch {}
         }
         if (Array.isArray(parsed.allowedOrigins)) {
           for (const orig of parsed.allowedOrigins) {
@@ -253,6 +262,56 @@ async function saveRuntimeConfig() {
   const payload = JSON.stringify(toSave, null, 2);
   await fs.writeFile(CONFIG_FILE, payload, { mode: 0o600 }).catch(() => {});
   await fs.writeFile(LOCAL_CONFIG_FILE, payload, { mode: 0o600 }).catch(() => {});
+}
+
+async function updateWindowsDesktopShortcut() {
+  if (process.platform !== 'win32') return false;
+  const launcherBatPath = path.join(__dirname, 'Conectar-Jarvis.bat');
+  if (!fsSync.existsSync(launcherBatPath)) return false;
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    '$launcherBat = $env:JARVIS_LAUNCHER_BAT',
+    '$agentDir = $env:JARVIS_AGENT_DIR',
+    "if (-not $launcherBat) { throw 'JARVIS_LAUNCHER_BAT ausente.' }",
+    '$candidates = @(',
+    "  (Join-Path $env:LOCALAPPDATA 'Google\\\\Chrome\\\\Application\\\\chrome.exe'),",
+    "  'C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe',",
+    "  'C:\\\\Program Files (x86)\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe',",
+    "  'C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe',",
+    "  'C:\\\\Program Files\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe'",
+    ')',
+    '$iconExe = $null',
+    'foreach ($p in $candidates) {',
+    '  if ($p -and (Test-Path -LiteralPath $p)) { $iconExe = $p; break }',
+    '}',
+    "$desk = [Environment]::GetFolderPath('Desktop')",
+    "if (-not $desk -or -not (Test-Path -LiteralPath $desk)) { $desk = Join-Path $env:USERPROFILE 'Desktop' }",
+    "if (-not (Test-Path -LiteralPath $desk)) { New-Item -ItemType Directory -Path $desk -Force | Out-Null }",
+    "$lnkPath = Join-Path $desk 'Jarvis Central.lnk'",
+    '$ws = New-Object -ComObject WScript.Shell',
+    '$lnk = $ws.CreateShortcut($lnkPath)',
+    '$lnk.TargetPath = $launcherBat',
+    '$lnk.Arguments = ""',
+    '$lnk.WorkingDirectory = $agentDir',
+    '$lnk.WindowStyle = 1',
+    'if ($iconExe) { $lnk.IconLocation = "$iconExe,0" }',
+    "$lnk.Description = 'Conectar Jarvis v6.0.0 (URL sincronizada automaticamente)'",
+    '$lnk.Save()',
+  ].join('\\n');
+  try {
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      {
+        env: { ...process.env, JARVIS_LAUNCHER_BAT: launcherBatPath, JARVIS_AGENT_DIR: __dirname },
+        timeout: 12000,
+      }
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function getOrCreateToken() {
@@ -569,12 +628,7 @@ async function openCockpitAppWindow(token, withWake) {
   if (now - lastBrowserWakeLaunchAt < 5000) return;
   lastBrowserWakeLaunchAt = now;
 
-  let base = runtimeConfig.cockpitUrl.split('#')[0];
-  try {
-    if (new URL(base).hostname.endsWith('.run.app')) {
-      base = '${AI_STUDIO_APP_URL}';
-    }
-  } catch {}
+  const base = (runtimeConfig.cockpitUrl || 'https://aistudio.google.com').split('#')[0];
   try {
     await fs.writeFile(PAIR_WINDOW_FILE, String(Date.now() + 15 * 60 * 1000));
   } catch {}
@@ -1940,23 +1994,41 @@ async function main() {
       return;
     }
 
-    if (req.method === 'POST' && urlObj.pathname === '/pair/config') {
+    if (req.method === 'POST' && (urlObj.pathname === '/pair/config' || urlObj.pathname === '/config/app-url')) {
       try {
         const parsed = await readJsonBody(req);
         let updated = false;
+        let shortcutUpdated = false;
         if (typeof parsed?.cockpitUrl === 'string' && isSafeAiStudioOrLocalCockpitUrl(parsed.cockpitUrl)) {
-          runtimeConfig.cockpitUrl = parsed.cockpitUrl.trim().split('#')[0];
-          updated = true;
+          const cleanCockpitUrl = parsed.cockpitUrl.trim().split('#')[0];
+          if (runtimeConfig.cockpitUrl !== cleanCockpitUrl) {
+            runtimeConfig.cockpitUrl = cleanCockpitUrl;
+            updated = true;
+          }
+          try {
+            const parsedUrl = new URL(cleanCockpitUrl);
+            if (!DEFAULT_ALLOWED_ORIGINS.has(parsedUrl.origin)) {
+              DEFAULT_ALLOWED_ORIGINS.add(parsedUrl.origin);
+              updated = true;
+            }
+          } catch {}
         }
         if (origin && isTrustedOrigin(origin) && !DEFAULT_ALLOWED_ORIGINS.has(origin)) {
           DEFAULT_ALLOWED_ORIGINS.add(origin);
           updated = true;
         }
-        if (updated) {
+        if (updated || urlObj.pathname === '/config/app-url') {
           await saveRuntimeConfig();
+          shortcutUpdated = await updateWindowsDesktopShortcut();
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, cockpitUrl: runtimeConfig.cockpitUrl }));
+        res.end(
+          JSON.stringify({
+            ok: true,
+            cockpitUrl: runtimeConfig.cockpitUrl,
+            shortcutUpdated,
+          })
+        );
       } catch (err) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));

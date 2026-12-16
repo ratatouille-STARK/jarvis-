@@ -56,6 +56,8 @@ export async function startLocalWakeListener(
 
   let stopped = false;
   let triggered = false;
+  let isRecognizing = false;
+  let consecutiveFailures = 0;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let recognition: SpeechRecognitionLike | null = null;
   let audioStream: MediaStream | null = null;
@@ -78,8 +80,15 @@ export async function startLocalWakeListener(
     options.onLevel?.(0);
   };
 
+  let handleVisibility: (() => void) | null = null;
+
   const stop = () => {
     stopped = true;
+    isRecognizing = false;
+    if (handleVisibility && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      handleVisibility = null;
+    }
     if (restartTimer) {
       clearTimeout(restartTimer);
       restartTimer = null;
@@ -151,8 +160,23 @@ export async function startLocalWakeListener(
     // Outros erros de getUserMedia nao impedem tentar SpeechRecognition se disponivel
   }
 
-  const bootRecognition = () => {
+  const scheduleRestart = (delayMs: number) => {
     if (stopped || triggered) return;
+    if (restartTimer) clearTimeout(restartTimer);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (!stopped && !triggered && !isRecognizing) {
+        try {
+          bootRecognition();
+        } catch {
+          // Silencioso
+        }
+      }
+    }, delayMs);
+  };
+
+  const bootRecognition = () => {
+    if (stopped || triggered || isRecognizing) return;
     const rec = new RecCtor();
     recognition = rec;
     rec.continuous = true;
@@ -162,6 +186,7 @@ export async function startLocalWakeListener(
 
     rec.onresult = (event) => {
       if (stopped || triggered) return;
+      consecutiveFailures = 0;
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
         const transcript = res?.[0]?.transcript || '';
@@ -183,31 +208,46 @@ export async function startLocalWakeListener(
         return;
       }
       if (code === 'audio-capture') {
-        stop();
-        options.onError?.('Microfone indisponível no momento para escuta local.');
+        isRecognizing = false;
+        consecutiveFailures++;
+        if (consecutiveFailures >= 4) {
+          stop();
+          options.onError?.('Microfone indisponível no momento para escuta local.');
+        }
+        return;
+      }
+      if (code === 'network' || code === 'aborted') {
+        consecutiveFailures = Math.min(consecutiveFailures + 1, 6);
       }
     };
 
     rec.onend = () => {
+      isRecognizing = false;
       if (stopped || triggered) return;
-      restartTimer = setTimeout(() => {
-        if (!stopped && !triggered) {
-          try {
-            bootRecognition();
-          } catch {
-            // Silencioso
-          }
-        }
-      }, 450);
+      const delay = consecutiveFailures > 0 ? Math.min(4000, 450 * consecutiveFailures) : 350;
+      scheduleRestart(delay);
     };
 
     try {
+      isRecognizing = true;
       rec.start();
       options.onStatusChange?.('listening');
     } catch {
-      options.onPermissionNeeded?.();
+      isRecognizing = false;
+      consecutiveFailures = Math.min(consecutiveFailures + 1, 6);
+      scheduleRestart(900);
     }
   };
+
+  if (typeof document !== 'undefined') {
+    handleVisibility = () => {
+      if (document.visibilityState === 'visible' && !stopped && !triggered && !isRecognizing) {
+        consecutiveFailures = 0;
+        scheduleRestart(250);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+  }
 
   bootRecognition();
   return { stop };

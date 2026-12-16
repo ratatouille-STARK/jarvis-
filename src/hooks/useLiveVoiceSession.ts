@@ -52,7 +52,19 @@ interface UseLiveVoiceSessionParams {
   }>;
   policyRef: MutableRefObject<PermissionPolicy>;
   lastActivityAtRef: MutableRefObject<number>;
-  handleApproveActionRef: MutableRefObject<(action: ProposedAction) => Promise<void>>;
+  handleApproveActionRef: MutableRefObject<
+    (action: ProposedAction) => Promise<{ ok: boolean; output: string }>
+  >;
+  executeEvolutionDecisionRef: MutableRefObject<
+    (decision: { mode: 'approve' | 'reject'; proposalIds: string[]; applyAll: boolean }) => Promise<{
+      ok: boolean;
+      error?: string;
+      integratedTitles?: string[];
+      rejectedTitles?: string[];
+      remainingPendingCount?: number;
+      localAgentSaved?: boolean;
+    }>
+  >;
   handleVoiceOrTextConfirmationRef: MutableRefObject<() => Promise<boolean>>;
   handleAddMemoryRef: MutableRefObject<(inputMem: {
     category: CerebroMemory['category'];
@@ -94,6 +106,7 @@ export function useLiveVoiceSession({
   policyRef,
   lastActivityAtRef,
   handleApproveActionRef,
+  executeEvolutionDecisionRef,
   handleVoiceOrTextConfirmationRef,
   handleAddMemoryRef,
   persistReminderRecord,
@@ -358,6 +371,26 @@ export function useLiveVoiceSession({
         };
 
         ws.onopen = () => {
+          const recentDialogue = messages
+            .filter((m) => m.id !== 'msg_welcome' && typeof m.text === 'string' && m.text.trim().length > 0)
+            .slice(-15)
+            .map((m) => ({ role: m.role, text: m.text }));
+          const pendingEvolutionsList = evolutionProposals
+            .filter((e) => e.status === 'pending')
+            .map((e) => ({
+              id: e.id,
+              title: e.title,
+              sector: e.sector,
+              category: e.category,
+              repoFullName: e.repoFullName,
+              whatItDoes: e.whatItDoes,
+              howItImprovesJarvis: e.howItImprovesJarvis,
+              ramEstimateMb: e.ramEstimateMb,
+              compatibility8Gb: e.compatibility8Gb,
+              realRisks: e.realRisks,
+              installMethod: e.installMethod,
+              status: e.status,
+            }));
           ws.send(
             JSON.stringify({
               type: 'init',
@@ -365,6 +398,8 @@ export function useLiveVoiceSession({
               memoriesSummary: recall.memoriesSummary || latestContextRef.current.memoriesSummary,
               recallContext: recall.recallContext,
               skillsSummary: recall.skillsSummary || latestContextRef.current.skillsSummary,
+              recentDialogue,
+              pendingEvolutionsList,
             })
           );
         };
@@ -379,6 +414,11 @@ export function useLiveVoiceSession({
             error?: string;
             transcript?: string;
             action?: ProposedAction;
+            awaitActionId?: string;
+            requestId?: string;
+            mode?: 'approve' | 'reject';
+            proposalIds?: string[];
+            applyAll?: boolean;
             mission?: AutonomousMission;
             deliverable?: StudioDeliverable;
             job?: BackgroundJob;
@@ -417,14 +457,19 @@ export function useLiveVoiceSession({
             });
             if (initialWakeTrailingText && initialWakeTrailingText.trim().length > 1) {
               ws.send(JSON.stringify({ type: 'text', text: initialWakeTrailingText.trim() }));
-            } else if (latestContextRef.current.pendingEvolutionsSummary) {
-              ws.send(
-                JSON.stringify({
-                  type: 'proactive_alert',
-                  text:
-                    '[SISTEMA EVOLUTION] Há propostas de melhoria pendentes na Fila de Concessão. Pergunte educadamente em 1 frase curta se o senhor deseja que você apresente agora.',
-                })
-              );
+            } else {
+              const pendingEvos = evolutionProposals.filter((e) => e.status === 'pending');
+              const unannounced = pendingEvos.filter((e) => !announcedEvolutionIdsRef.current.has(e.id));
+              if (unannounced.length > 0) {
+                unannounced.forEach((e) => announcedEvolutionIdsRef.current.add(e.id));
+                const sectors = Array.from(new Set(unannounced.map((e) => e.sector || e.category))).slice(0, 3);
+                ws.send(
+                  JSON.stringify({
+                    type: 'proactive_alert',
+                    text: `[SISTEMA EVOLUTION] Há ${unannounced.length} nova(s) proposta(s) de melhoria pendente(s) (${sectors.join(', ')}). Pergunte educadamente em 1 frase curta se o senhor deseja que você apresente agora.`,
+                  })
+                );
+              }
             }
             return;
           }
@@ -586,6 +631,39 @@ export function useLiveVoiceSession({
             return;
           }
 
+          if (msg.type === 'evolution_decision_request' && msg.requestId) {
+            void executeEvolutionDecisionRef
+              .current({
+                mode: msg.mode === 'reject' ? 'reject' : 'approve',
+                proposalIds: Array.isArray(msg.proposalIds) ? msg.proposalIds : [],
+                applyAll: Boolean(msg.applyAll),
+              })
+              .then((res) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'evolution_decision_result',
+                      requestId: msg.requestId,
+                      ...res,
+                    })
+                  );
+                }
+              })
+              .catch((err) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'evolution_decision_result',
+                      requestId: msg.requestId,
+                      ok: false,
+                      error: err instanceof Error ? err.message : 'Falha ao persistir decisão de evolução.',
+                    })
+                  );
+                }
+              });
+            return;
+          }
+
           if (msg.type === 'proposed_action' && msg.action) {
             const action: ProposedAction = {
               ...msg.action,
@@ -593,9 +671,30 @@ export function useLiveVoiceSession({
             };
             setProposedActions((prev) => [action, ...prev]);
             if (action.autoExecute) {
-              void handleApproveActionRef.current(action);
+              void handleApproveActionRef.current(action).then((res) => {
+                if (msg.awaitActionId && ws.readyState === WebSocket.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'action_execution_ack',
+                      actionId: msg.awaitActionId,
+                      ok: res.ok,
+                      output: res.output,
+                    })
+                  );
+                }
+              });
             } else {
               setRightDrawerOpen(true);
+              if (msg.awaitActionId && ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'action_execution_ack',
+                    actionId: msg.awaitActionId,
+                    ok: false,
+                    output: 'Ação aguardando autorização do operador na Fila de Concessão.',
+                  })
+                );
+              }
             }
             return;
           }
@@ -677,6 +776,8 @@ export function useLiveVoiceSession({
     [
       defaultMissionCycles,
       episodes,
+      evolutionProposals,
+      executeEvolutionDecisionRef,
       handleAddMemoryRef,
       handleApproveActionRef,
       handleVoiceOrTextConfirmationRef,
@@ -843,6 +944,24 @@ export function useLiveVoiceSession({
       }
     }
   }, [voiceListenPolicy, voiceState, armLocalWakeStandby, startLiveVoice, stopLocalWakeStandby]);
+
+  // Re-arma escuta continua ou live voice ao voltar para a aba visivel (se nao foi parado manualmente)
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVis = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (manualVoiceStopRef.current || voiceListenPolicyRef.current === 'manual') return;
+      if (voiceStateRef.current === 'disconnected') {
+        if (voiceListenPolicyRef.current === 'always_connected') {
+          void startLiveVoice();
+        } else if (voiceListenPolicyRef.current === 'wake_standby') {
+          void armLocalWakeStandby();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [armLocalWakeStandby, startLiveVoice]);
 
   // Retorna suavemente para escuta local "Jarvis" apos 75s de silencio na chamada ao vivo
   useEffect(() => {

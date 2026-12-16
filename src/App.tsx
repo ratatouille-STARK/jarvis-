@@ -184,6 +184,9 @@ export default function App() {
   const [proposedActions, setProposedActions] = useState<ProposedAction[]>([]);
   const [missions, setMissions] = useState<AutonomousMission[]>([]);
   const [executingId, setExecutingId] = useState<string | null>(null);
+  const [activeMcpIds, setActiveMcpIds] = useState<string[]>([]);
+  const [geminiConfigNotice, setGeminiConfigNotice] = useState<string | null>(null);
+  const [geminiBannerDismissed, setGeminiBannerDismissed] = useState(false);
   const [auditLog, setAuditLog] = useState<AuditEntry[]>([]);
   const [dockCollapsed, setDockCollapsed] = useState(false);
 
@@ -321,7 +324,19 @@ export default function App() {
     async () => {}
   );
   const stopLiveVoiceRef = useRef<(manual?: boolean) => void>(() => {});
-  const handleApproveActionRef = useRef<(action: ProposedAction) => Promise<void>>(async () => {});
+  const handleApproveActionRef = useRef<
+    (action: ProposedAction) => Promise<{ ok: boolean; output: string }>
+  >(async () => ({ ok: false, output: '' }));
+  const executeEvolutionDecisionRef = useRef<
+    (decision: { mode: 'approve' | 'reject'; proposalIds: string[]; applyAll: boolean }) => Promise<{
+      ok: boolean;
+      error?: string;
+      integratedTitles?: string[];
+      rejectedTitles?: string[];
+      remainingPendingCount?: number;
+      localAgentSaved?: boolean;
+    }>
+  >(async () => ({ ok: false, error: 'Não inicializado.' }));
   const handleVoiceOrTextConfirmationRef = useRef<() => Promise<boolean>>(async () => false);
   const handleAddMemoryRef = useRef<
     (inputMem: {
@@ -383,14 +398,32 @@ export default function App() {
       .join('\n\n');
   }, [skills, activeWorkspaceId]);
 
+  const pendingEvolutionsList = useMemo(
+    () =>
+      evolutionProposals
+        .filter((e) => e.status === 'pending')
+        .map((e) => ({
+          id: e.id,
+          title: e.title,
+          category: e.category,
+          sector: e.sector,
+          repoFullName: e.repoFullName,
+          whatItDoes: e.whatItDoes,
+          howItImprovesJarvis: e.howItImprovesJarvis,
+          ramEstimateMb: e.ramEstimateMb,
+          realRisks: e.realRisks,
+          installMethod: e.installMethod,
+        })),
+    [evolutionProposals]
+  );
+
   const pendingEvolutionsSummary = useMemo(() => {
     const pendingEvos = evolutionProposals.filter((e) => e.status === 'pending');
     if (pendingEvos.length === 0) return '';
     return pendingEvos
-      .slice(0, 6)
       .map(
         (e) =>
-          `- [${e.sector || e.category}] ${e.title} (${e.repoFullName}, ~${e.ramEstimateMb} MB): ${e.howItImprovesJarvis}`
+          `- [ID: ${e.id}] [${e.sector || e.category}] ${e.title} (${e.repoFullName}, ~${e.ramEstimateMb} MB RAM, método: ${e.installMethod}): ${e.whatItDoes}. Melhoria: ${e.howItImprovesJarvis}. Riscos: ${e.realRisks}`
       )
       .join('\n');
   }, [evolutionProposals]);
@@ -420,8 +453,10 @@ export default function App() {
     memoriesSummary,
     skillsSummary: skillsSummaryFallback,
     pendingEvolutionsSummary,
+    pendingEvolutionsList,
     pendingActionsSummary,
     activeMcpTools,
+    recentDialogue: [] as Array<{ role: 'user' | 'model'; text: string }>,
     userUid: user?.uid ?? null,
   });
 
@@ -588,6 +623,8 @@ export default function App() {
     setEpisodes,
     setChatThreads,
     setPolicy,
+    setMcpServers,
+    setEvolutionProposals,
     voiceStateRef: voiceStateBridgeRef,
     pendingHashWakeRef,
     startLiveVoiceRef,
@@ -741,6 +778,7 @@ export default function App() {
     policyRef,
     lastActivityAtRef,
     handleApproveActionRef,
+    executeEvolutionDecisionRef,
     handleVoiceOrTextConfirmationRef,
     handleAddMemoryRef,
     persistReminderRecord,
@@ -779,6 +817,11 @@ export default function App() {
   stopLiveVoiceRef.current = stopLiveVoice;
 
   useEffect(() => {
+    const recentDialogue = messages
+      .filter((m) => m.id !== 'msg_welcome' && m.text.trim().length > 0)
+      .slice(-15)
+      .map((m) => ({ role: m.role, text: m.text }));
+
     latestContextRef.current = {
       personalityMode,
       cognitiveMode,
@@ -812,8 +855,10 @@ export default function App() {
       memoriesSummary,
       skillsSummary: skillsSummaryFallback,
       pendingEvolutionsSummary,
+      pendingEvolutionsList,
       pendingActionsSummary,
       activeMcpTools,
+      recentDialogue,
       userUid: user?.uid ?? null,
     };
 
@@ -845,8 +890,10 @@ export default function App() {
     memoriesSummary,
     skillsSummaryFallback,
     pendingEvolutionsSummary,
+    pendingEvolutionsList,
     pendingActionsSummary,
     activeMcpTools,
+    messages,
     user,
     voiceState,
   ]);
@@ -1087,6 +1134,8 @@ export default function App() {
           permissions: policy,
           history: chatThreads,
           settings: settingsSnapshot,
+          mcpServers,
+          evolutionProposals,
         });
       }, 1200);
     }
@@ -1128,6 +1177,26 @@ export default function App() {
     }, 60_000);
     return () => window.clearInterval(timer);
   }, [fetchCloudWorkerStatus, user?.uid]);
+
+  useEffect(() => {
+    let active = true;
+    void fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { geminiConfigured?: boolean } | null) => {
+        if (!active || !data) return;
+        if (data.geminiConfigured === false) {
+          setGeminiConfigNotice(
+            'Chave GEMINI_API_KEY ausente nesta conta/ambiente. Configure em Configurações > Segredos > GEMINI_API_KEY para ativar Voz ao Vivo e Gemini.'
+          );
+        } else {
+          setGeminiConfigNotice(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     void fetchCloudProviders(false);
@@ -1378,9 +1447,12 @@ export default function App() {
     }
   };
 
-  const handleApproveAction = async (action: ProposedAction) => {
+  const handleApproveAction = async (
+    action: ProposedAction
+  ): Promise<{ ok: boolean; output: string }> => {
     setExecutingId(action.id);
     setUiNotice(null);
+    let activeMcpId: string | null = null;
 
     try {
       let output = '';
@@ -1401,6 +1473,11 @@ export default function App() {
 
         if (!endpointOrCommand) {
           throw new Error('Servidor MCP correspondente não encontrado ou desconectado.');
+        }
+
+        if (srv?.id) {
+          activeMcpId = srv.id;
+          setActiveMcpIds((prev) => (prev.includes(srv.id) ? prev : [...prev, srv.id]));
         }
 
         if (transport === 'remote_http') {
@@ -1447,9 +1524,12 @@ export default function App() {
         setBrowserFolderEntries(refreshed);
       } else if (action.category === 'browser' || action.category === 'chrome_control') {
         const url = String(action.args.resolvedUrl || action.args.url || action.previewCode || '');
-        output = url
-          ? `Link liberado para o navegador: ${url}`
-          : 'Conecte o Agente Local v6.0 para acionar play/pausa/tela cheia direto no Chrome.';
+        if (!url) {
+          throw new Error(
+            'Conecte o Agente Local v6.0 e a Extensão Chrome Bridge para controlar abas/anúncios no Chrome.'
+          );
+        }
+        output = `Link liberado para o navegador: ${url}`;
         if (activeTab !== 'chat') setLeftDrawerOpen(true);
       } else {
         throw new Error(
@@ -1488,6 +1568,7 @@ export default function App() {
       });
 
       await reportExecutionFeedback(action.title, 'executed', output);
+      return { ok: true, output };
     } catch (err: unknown) {
       const errMessage = err instanceof Error ? err.message : 'Erro desconhecido ao executar ação.';
       setProposedActions((prev) =>
@@ -1505,12 +1586,95 @@ export default function App() {
       });
       setUiNotice(errMessage);
       await reportExecutionFeedback(action.title, 'failed', errMessage);
+      return { ok: false, output: errMessage };
     } finally {
+      if (activeMcpId) {
+        const clearedId = activeMcpId;
+        setActiveMcpIds((prev) => prev.filter((id) => id !== clearedId));
+      }
       setExecutingId(null);
     }
   };
 
   handleApproveActionRef.current = handleApproveAction;
+
+  const executeEvolutionDecision = async (decision: {
+    mode: 'approve' | 'reject';
+    proposalIds: string[];
+    applyAll: boolean;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    integratedTitles?: string[];
+    rejectedTitles?: string[];
+    remainingPendingCount?: number;
+    localAgentSaved?: boolean;
+  }> => {
+    const pendingList = evolutionProposals.filter((e) => e.status === 'pending');
+    if (pendingList.length === 0) {
+      return { ok: false, error: 'Não há propostas pendentes na Fila de Evolução.' };
+    }
+    const wantedIds = new Set(decision.proposalIds.map((id) => String(id).trim()).filter(Boolean));
+    const targets = decision.applyAll
+      ? pendingList
+      : pendingList.filter(
+          (e) =>
+            wantedIds.has(e.id) ||
+            wantedIds.has(e.title) ||
+            wantedIds.has(e.repoFullName)
+        );
+    if (targets.length === 0) {
+      return {
+        ok: false,
+        error: 'Nenhuma proposta pendente correspondente foi encontrada pelos IDs informados.',
+      };
+    }
+
+    const integratedTitles: string[] = [];
+    const rejectedTitles: string[] = [];
+    const targetIdSet = new Set(targets.map((t) => t.id));
+
+    for (const proposal of targets) {
+      if (decision.mode === 'approve') {
+        await handleApproveEvolution(proposal);
+        integratedTitles.push(proposal.title);
+      } else {
+        await handleRejectEvolution(proposal);
+        rejectedTitles.push(proposal.title);
+      }
+    }
+
+    const nextEvolutionProposals = evolutionProposals.map((e) =>
+      targetIdSet.has(e.id)
+        ? { ...e, status: decision.mode === 'approve' ? ('approved' as const) : ('rejected' as const) }
+        : e
+    );
+    const remainingPendingCount = nextEvolutionProposals.filter((e) => e.status === 'pending').length;
+
+    let localAgentSaved = false;
+    if (agentStatus.connected && agentToken.trim()) {
+      const syncRes = await syncDadosToLocalAgent(agentUrl, agentToken, {
+        memories,
+        skills,
+        episodes,
+        permissions: policy,
+        history: chatThreads,
+        mcpServers,
+        evolutionProposals: nextEvolutionProposals,
+      });
+      localAgentSaved = Boolean(syncRes.ok);
+    }
+
+    return {
+      ok: true,
+      integratedTitles,
+      rejectedTitles,
+      remainingPendingCount,
+      localAgentSaved,
+    };
+  };
+
+  executeEvolutionDecisionRef.current = executeEvolutionDecision;
 
   const handleVoiceOrTextConfirmation = useCallback(async (): Promise<boolean> => {
     const waitingReminder = reminders.find((r) => r.status === 'pending_permission');
@@ -1632,21 +1796,22 @@ export default function App() {
         textToSend
       )
     ) {
-      const first = pendingEvos[0];
       const listSummary = pendingEvos
-        .slice(0, 3)
         .map(
           (e, i) =>
-            `${i + 1}. **${e.title}** (${e.sector || e.category}, ~${e.ramEstimateMb} MB): ${e.howItImprovesJarvis}`
+            `${i + 1}. **${e.title}** (ID: \`${e.id}\` · ${e.sector || e.category})\n` +
+            `   • O que faz: ${e.whatItDoes}\n` +
+            `   • Consumo estimado: ~${e.ramEstimateMb} MB RAM/CPU (MCPs instalados ficam em modo sob demanda · 0 MB ociosos)\n` +
+            `   • Riscos e permissões: ${e.realRisks}`
         )
-        .join('\n');
+        .join('\n\n');
       setMessages((prev) => [
         ...prev,
         { id: `msg_${Date.now()}_u`, role: 'user', text: textToSend, timestamp: new Date().toISOString() },
         {
           id: `msg_${Date.now()}_evopres`,
           role: 'model',
-          text: `Temos ${pendingEvos.length} proposta(s) na Fila de Concessão:\n\n${listSummary}\n\nQuer que eu integre "${first.title}" ao sistema agora? É só dizer "Sim, integra".`,
+          text: `Temos ${pendingEvos.length} proposta(s) real(is) na Fila de Evolução:\n\n${listSummary}\n\nDiga quais deseja integrar ou diga "Sim, integra todas".`,
           timestamp: new Date().toISOString(),
         },
       ]);
@@ -1730,6 +1895,7 @@ export default function App() {
           recallContext: recall.recallContext,
           skillsSummary: recall.skillsSummary || skillsSummaryFallback,
           pendingEvolutionsSummary,
+          evolutionProposals: pendingEvos,
           pendingActionsSummary,
           activeMcpTools,
           disabledModules,
@@ -1746,6 +1912,11 @@ export default function App() {
         proposedActions?: ProposedAction[];
         proposedMissions?: AutonomousMission[];
         shoppingDeals?: ShoppingDealOption[];
+        evolutionDecisionsToApply?: Array<{
+          mode: 'approve' | 'reject';
+          proposalIds: string[];
+          applyAll: boolean;
+        }>;
         memoriesToSave?: Array<{
           category: CerebroMemory['category'];
           title: string;
@@ -1837,10 +2008,34 @@ export default function App() {
         void persistModelTelemetry(data.modelTelemetry);
       }
 
+      let finalReplyText = data.reply || 'Tudo certo por aqui.';
+      if (Array.isArray(data.evolutionDecisionsToApply) && data.evolutionDecisionsToApply.length > 0) {
+        const appliedSummaries: string[] = [];
+        for (const dec of data.evolutionDecisionsToApply) {
+          const decRes = await executeEvolutionDecision(dec);
+          if (decRes.ok) {
+            const approvedList = decRes.integratedTitles?.length
+              ? `Integradas e salvas na nuvem/conta${decRes.localAgentSaved ? ' e na pasta dados/ do Agente Local' : ''}: ${decRes.integratedTitles.join(', ')}.`
+              : '';
+            const rejectedList = decRes.rejectedTitles?.length
+              ? `Rejeitadas e registradas em quarentena: ${decRes.rejectedTitles.join(', ')}.`
+              : '';
+            appliedSummaries.push(
+              [approvedList, rejectedList, `Restam ${decRes.remainingPendingCount ?? 0} pendente(s).`]
+                .filter(Boolean)
+                .join(' ')
+            );
+          } else {
+            appliedSummaries.push(decRes.error || 'Nenhuma proposta aplicada.');
+          }
+        }
+        finalReplyText = appliedSummaries.join('\n');
+      }
+
       const modelMsg: ChatMessage = {
         id: `msg_${Date.now()}_m`,
         role: 'model',
-        text: data.reply || 'Tudo certo por aqui.',
+        text: finalReplyText,
         timestamp: new Date().toISOString(),
         providerLabel: data.providerLabel,
         specialistLabel: data.specialistLabel,
@@ -2116,6 +2311,28 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {geminiConfigNotice && !geminiBannerDismissed && (
+        <div className="mx-6 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/12 px-4 py-2.5 text-xs text-amber-100">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div className="flex flex-col gap-0.5">
+              <span className="font-semibold text-amber-200">
+                GEMINI_API_KEY não configurada neste ambiente
+              </span>
+              <span className="text-amber-100/90">{geminiConfigNotice}</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setGeminiBannerDismissed(true)}
+            className="rounded p-1 text-amber-300 hover:bg-amber-400/15 hover:text-amber-100"
+            aria-label="Fechar aviso de chave Gemini"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {cloudWorkerStatus && !cloudWorkerStatus.offlineAutomationReady && (
         <div className="mx-6 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/12 px-4 py-2.5 text-xs text-amber-100">
@@ -3175,6 +3392,7 @@ export default function App() {
         <main className="flex-1 overflow-y-auto">
           <ModulesView
             mcpServers={mcpServers}
+            activeMcpIds={activeMcpIds}
             agentConnected={agentStatus.connected}
             agentUrl={agentUrl}
             agentToken={agentToken}

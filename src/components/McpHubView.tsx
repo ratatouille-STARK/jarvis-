@@ -34,6 +34,7 @@ interface CatalogEntry {
 
 interface McpHubViewProps {
   mcpServers: McpServerConfig[];
+  activeMcpIds?: string[];
   agentConnected: boolean;
   agentUrl: string;
   agentToken: string;
@@ -60,6 +61,7 @@ interface McpHubViewProps {
 
 export function McpHubView({
   mcpServers,
+  activeMcpIds = [],
   agentConnected,
   agentUrl,
   agentToken,
@@ -629,6 +631,11 @@ export function McpHubView({
         </form>
 
         <div className="mt-5 space-y-3">
+          {mcpServers.length > 0 && (
+            <p className="text-[11px] text-slate-400">
+              Execução sob demanda ativa: conectores instalados permanecem ociosos (0 MB de RAM) e só conectam durante a tarefa solicitada.
+            </p>
+          )}
           {mcpServers.length === 0 ? (
             <div className="rounded-lg border border-white/[0.06] bg-[#0D121D] p-5 text-center">
               <p className="text-sm text-slate-300">Nenhum plugin MCP registrado ainda.</p>
@@ -639,6 +646,7 @@ export function McpHubView({
           ) : (
             mcpServers.map((srv) => {
               const isTesting = testingId === srv.id;
+              const isRunningNow = activeMcpIds.includes(srv.id);
               const tools = srv.discoveredTools || [];
               return (
                 <div
@@ -684,13 +692,22 @@ export function McpHubView({
                       <button
                         type="button"
                         onClick={() => onToggleMcpEnabled(srv.id, !srv.enabled)}
-                        className={`rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                          srv.enabled
-                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                            : 'border-white/[0.08] bg-[#131A29] text-slate-400'
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                          isRunningNow
+                            ? 'border-emerald-400/60 bg-emerald-500/25 text-emerald-200'
+                            : srv.enabled
+                              ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-200'
+                              : 'border-white/[0.08] bg-[#131A29] text-slate-400'
                         }`}
                       >
-                        {srv.enabled ? 'Ativo' : 'Pausado'}
+                        {isRunningNow && (
+                          <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                        )}
+                        {isRunningNow
+                          ? 'Ativo agora em tarefa'
+                          : srv.enabled
+                            ? 'Instalado · Sob demanda (Ocioso · 0 MB RAM)'
+                            : 'Pausado (0 MB RAM)'}
                       </button>
                       <button
                         type="button"

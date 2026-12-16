@@ -1,14 +1,22 @@
-export const AI_STUDIO_APP_URL =
-  'https://aistudio.google.com/apps/de83df4f-363d-4c96-a9a3-fa6326cfd947?showAssistant=true&showPreview=true&fullscreenApplet=true';
-export const DEFAULT_COCKPIT_URL = AI_STUDIO_APP_URL;
-export const DEV_COCKPIT_ORIGIN = 'https://ais-dev-lbh54bamejepkx2av4fbl5-587380525985.us-east1.run.app';
-export const PRE_COCKPIT_ORIGIN = 'https://ais-pre-lbh54bamejepkx2av4fbl5-587380525985.us-east1.run.app';
+export const AI_STUDIO_APP_URL = '';
+export const DEFAULT_COCKPIT_URL = '';
+export const DEV_COCKPIT_ORIGIN = '';
+export const PRE_COCKPIT_ORIGIN = '';
 
 export function isValidAiStudioAppUrl(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
   try {
     const parsed = new URL(raw.trim().split('#')[0]);
     if (parsed.hostname === 'aistudio.google.com' && parsed.pathname.startsWith('/apps/')) {
+      return true;
+    }
+    if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) {
+      return true;
+    }
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
       return true;
     }
     return false;
@@ -19,39 +27,65 @@ export function isValidAiStudioAppUrl(raw: unknown): raw is string {
 
 export function detectInitialAiStudioAppUrl(): string {
   try {
-    if (typeof window !== 'undefined') {
-      const saved = window.localStorage.getItem('jarvis_ai_studio_app_url');
-      if (isValidAiStudioAppUrl(saved)) return saved.trim().split('#')[0];
-      if (typeof document !== 'undefined' && isValidAiStudioAppUrl(document.referrer)) {
-        return document.referrer.trim().split('#')[0];
-      }
-      if (isValidAiStudioAppUrl(window.location.href)) {
-        return window.location.href.trim().split('#')[0];
+    if (typeof document !== 'undefined' && document.referrer) {
+      const refClean = document.referrer.trim().split('#')[0];
+      const refUrl = new URL(refClean);
+      if (refUrl.hostname === 'aistudio.google.com' && refUrl.pathname.startsWith('/apps/')) {
+        return refClean;
       }
     }
   } catch {
     // Ignora
   }
-  return AI_STUDIO_APP_URL;
+  try {
+    if (typeof window !== 'undefined') {
+      const hrefClean = window.location.href.trim().split('#')[0];
+      const saved = window.localStorage.getItem('jarvis_ai_studio_app_url');
+      if (isValidAiStudioAppUrl(hrefClean)) {
+        const hrefUrl = new URL(hrefClean);
+        if (hrefUrl.hostname === 'aistudio.google.com' && hrefUrl.pathname.startsWith('/apps/')) {
+          return hrefClean;
+        }
+        if (saved && isValidAiStudioAppUrl(saved) && saved.includes('aistudio.google.com/apps/')) {
+          return saved.trim().split('#')[0];
+        }
+        if (hrefUrl.hostname.endsWith('.run.app')) {
+          return hrefClean;
+        }
+      }
+      if (isValidAiStudioAppUrl(saved)) {
+        return saved.trim().split('#')[0];
+      }
+      if (isValidAiStudioAppUrl(hrefClean)) {
+        return hrefClean;
+      }
+    }
+  } catch {
+    // Ignora
+  }
+  return 'https://aistudio.google.com';
 }
 
 export function resolveExternalCockpitUrl(cockpitUrl?: string): string {
-  if (!cockpitUrl || !/^https?:\/\//i.test(cockpitUrl)) return AI_STUDIO_APP_URL;
-  try {
-    const parsed = new URL(cockpitUrl.split('#')[0]);
-    if (parsed.hostname.endsWith('.run.app')) {
-      return AI_STUDIO_APP_URL;
-    }
-    if (parsed.hostname === 'aistudio.google.com') {
-      if (parsed.pathname.startsWith('/apps/')) {
-        return parsed.toString();
+  if (cockpitUrl && /^https?:\/\//i.test(cockpitUrl)) {
+    try {
+      const parsed = new URL(cockpitUrl.trim().split('#')[0]);
+      if (parsed.hostname === 'aistudio.google.com') {
+        return parsed.pathname.startsWith('/apps/') ? parsed.toString() : 'https://aistudio.google.com';
       }
-      return AI_STUDIO_APP_URL;
+      if (
+        parsed.hostname.endsWith('.run.app') ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1'
+      ) {
+        return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname) + parsed.search;
+      }
+      return parsed.toString();
+    } catch {
+      // Fallback abaixo
     }
-    return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname);
-  } catch {
-    return AI_STUDIO_APP_URL;
   }
+  return detectInitialAiStudioAppUrl();
 }
 
 export function toWindowsCrlf(text: string): string {

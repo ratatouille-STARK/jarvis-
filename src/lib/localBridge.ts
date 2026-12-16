@@ -17,6 +17,8 @@ export interface LocalDadosSyncPayload {
   permissions?: unknown;
   history?: unknown[];
   settings?: Record<string, unknown>;
+  mcpServers?: unknown[];
+  evolutionProposals?: unknown[];
 }
 
 interface AgentJsonResponse {
@@ -720,23 +722,31 @@ export async function loadDadosFromLocalAgent(
   };
 }
 
-export async function syncLocalAgentCockpitUrl(
+export async function syncLocalAgentAppUrl(
   agentUrl: string,
   token: string,
   cockpitUrl: string
-): Promise<{ ok: boolean; cockpitUrl?: string; error?: string }> {
+): Promise<{ ok: boolean; cockpitUrl?: string; shortcutUpdated?: boolean; error?: string }> {
   const cleanUrl = agentUrl.replace(/\/+$/, '');
   if (!token.trim()) {
     return { ok: false, error: 'Agente não pareado.' };
   }
-  const res = await agentFetchJson(`${cleanUrl}/pair/config`, {
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token.trim()}`,
+  };
+  let res = await agentFetchJson(`${cleanUrl}/config/app-url`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token.trim()}`,
-    },
+    headers,
     body: JSON.stringify({ cockpitUrl }),
   });
+  if (res.status === 404) {
+    res = await agentFetchJson(`${cleanUrl}/pair/config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ cockpitUrl }),
+    });
+  }
   if (!res.ok || !res.data.ok) {
     return {
       ok: false,
@@ -748,7 +758,16 @@ export async function syncLocalAgentCockpitUrl(
   return {
     ok: true,
     cockpitUrl: typeof res.data.cockpitUrl === 'string' ? res.data.cockpitUrl : undefined,
+    shortcutUpdated: Boolean(res.data.shortcutUpdated),
   };
+}
+
+export async function syncLocalAgentCockpitUrl(
+  agentUrl: string,
+  token: string,
+  cockpitUrl: string
+): Promise<{ ok: boolean; cockpitUrl?: string; shortcutUpdated?: boolean; error?: string }> {
+  return syncLocalAgentAppUrl(agentUrl, token, cockpitUrl);
 }
 
 export async function setLocalAgentWakeControl(

@@ -14,7 +14,7 @@ import {
   readDirectoryEntries,
   scanLocalDrives,
   setLocalAgentWakeControl,
-  syncLocalAgentCockpitUrl,
+  syncLocalAgentAppUrl,
 } from '../lib/localBridge';
 import { mergeById } from '../lib/localVault';
 import type {
@@ -22,9 +22,11 @@ import type {
   CerebroMemory,
   ChatThread,
   ConversationEpisode,
+  EvolutionProposal,
   HuntThrottleLevel,
   LiveVoiceState,
   LocalAgentStatus,
+  McpServerConfig,
   PermissionPolicy,
   ValidatedSkill,
 } from '../types/jarvis';
@@ -38,6 +40,8 @@ interface UseLocalAgentBridgeParams {
   setEpisodes: Dispatch<SetStateAction<ConversationEpisode[]>>;
   setChatThreads: Dispatch<SetStateAction<ChatThread[]>>;
   setPolicy: Dispatch<SetStateAction<PermissionPolicy>>;
+  setMcpServers?: Dispatch<SetStateAction<McpServerConfig[]>>;
+  setEvolutionProposals?: Dispatch<SetStateAction<EvolutionProposal[]>>;
   voiceStateRef: MutableRefObject<LiveVoiceState>;
   pendingHashWakeRef: MutableRefObject<boolean>;
   startLiveVoiceRef: MutableRefObject<(initialWakeTrailingText?: string) => Promise<void>>;
@@ -53,6 +57,8 @@ export function useLocalAgentBridge({
   setEpisodes,
   setChatThreads,
   setPolicy,
+  setMcpServers,
+  setEvolutionProposals,
   voiceStateRef,
   pendingHashWakeRef,
   startLiveVoiceRef,
@@ -93,6 +99,7 @@ export function useLocalAgentBridge({
   const initialDrivesScannedRef = useRef<boolean>(false);
   const outdatedAgentWarnedRef = useRef<boolean>(false);
   const dadosLoadedForSessionRef = useRef<string | null>(null);
+  const urlSyncedForSessionRef = useRef<string | null>(null);
   const lastHandledWakeIdRef = useRef('');
   const checkInFlightRef = useRef<boolean>(false);
 
@@ -238,6 +245,7 @@ export function useLocalAgentBridge({
         setAgentStatus(status);
         if (!status.connected) {
           dadosLoadedForSessionRef.current = null;
+          urlSyncedForSessionRef.current = null;
         } else {
           const sessionKey = `${status.url}::${status.dirHash || 'local'}`;
           if (status.dadosSyncReady && dadosLoadedForSessionRef.current !== sessionKey) {
@@ -254,6 +262,18 @@ export function useLocalAgentBridge({
               if (Array.isArray(d.episodes) && d.episodes.length > 0) {
                 setEpisodes((prev) => mergeById(prev, d.episodes as ConversationEpisode[]));
               }
+              if (Array.isArray(d.mcpServers) && d.mcpServers.length > 0 && setMcpServers) {
+                setMcpServers((prev) => mergeById(prev, d.mcpServers as McpServerConfig[]));
+              }
+              if (
+                Array.isArray(d.evolutionProposals) &&
+                d.evolutionProposals.length > 0 &&
+                setEvolutionProposals
+              ) {
+                setEvolutionProposals((prev) =>
+                  mergeById(prev, d.evolutionProposals as EvolutionProposal[])
+                );
+              }
               if (Array.isArray(d.history) && d.history.length > 0) {
                 setChatThreads((prev) => mergeById(prev, d.history as ChatThread[]).slice(0, 40));
               }
@@ -265,6 +285,32 @@ export function useLocalAgentBridge({
                 }));
               }
             });
+          }
+
+          if (urlSyncedForSessionRef.current !== sessionKey) {
+            urlSyncedForSessionRef.current = sessionKey;
+            const liveRefUrl =
+              typeof document !== 'undefined' && isValidAiStudioAppUrl(document.referrer)
+                ? document.referrer.trim().split('#')[0]
+                : '';
+            const liveWinUrl =
+              typeof window !== 'undefined' && isValidAiStudioAppUrl(window.location.href)
+                ? window.location.href.trim().split('#')[0]
+                : '';
+            const bestCockpitUrl =
+              (liveRefUrl.includes('aistudio.google.com/apps/') ? liveRefUrl : '') ||
+              (liveWinUrl && !liveWinUrl.includes('127.0.0.1') && !liveWinUrl.includes('localhost')
+                ? liveWinUrl
+                : '') ||
+              (isValidAiStudioAppUrl(aiStudioAppUrl) ? aiStudioAppUrl.trim().split('#')[0] : '') ||
+              liveWinUrl ||
+              preferredCockpit;
+            if (bestCockpitUrl && isValidAiStudioAppUrl(bestCockpitUrl)) {
+              if (bestCockpitUrl !== aiStudioAppUrl) {
+                setAiStudioAppUrl(bestCockpitUrl);
+              }
+              void syncLocalAgentAppUrl(status.url, activeToken, bestCockpitUrl);
+            }
           }
         }
 
@@ -304,6 +350,8 @@ export function useLocalAgentBridge({
       aiStudioAppUrl,
       setChatThreads,
       setEpisodes,
+      setEvolutionProposals,
+      setMcpServers,
       setMemories,
       setPolicy,
       setSkills,
@@ -354,16 +402,22 @@ export function useLocalAgentBridge({
 
   const handleSyncAiStudioAppUrl = async () => {
     if (!isValidAiStudioAppUrl(aiStudioAppUrl)) {
-      setUiNotice('Informe uma URL válida do app no Google AI Studio (https://aistudio.google.com/apps/...).');
+      setUiNotice(
+        'Informe uma URL válida do app no AI Studio (https://aistudio.google.com/apps/... ou https://*.run.app).'
+      );
       return;
     }
     const clean = aiStudioAppUrl.trim().split('#')[0];
     setAiStudioAppUrl(clean);
     setSyncingAiStudioUrl(true);
     try {
-      const res = await syncLocalAgentCockpitUrl(agentUrl, agentToken, clean);
+      const res = await syncLocalAgentAppUrl(agentUrl, agentToken, clean);
       if (res.ok) {
-        setUiNotice('URL do AI Studio salva no agente local! O atalho Jarvis Central abrirá este app.');
+        setUiNotice(
+          res.shortcutUpdated
+            ? 'URL salva e atalho "Jarvis Central" atualizado na Área de Trabalho!'
+            : 'URL do app sincronizada no agente local!'
+        );
       } else {
         setUiNotice(res.error || 'Não foi possível salvar a URL no agente local.');
       }
