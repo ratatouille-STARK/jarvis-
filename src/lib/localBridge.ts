@@ -7,6 +7,28 @@ import type {
   ProposedAction,
 } from '../types/jarvis';
 
+export async function probeLocalAgentHealth(agentUrl: string): Promise<{
+  ok: boolean;
+  version?: string;
+  clientActive?: boolean;
+  callerOriginAllowed?: boolean;
+}> {
+  const cleanUrl = agentUrl.replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${cleanUrl}/health`, { method: 'GET' });
+    if (!res.ok) return { ok: false };
+    const data = (await res.json()) as Record<string, unknown>;
+    return {
+      ok: Boolean(data.ok),
+      version: data.version ? String(data.version) : undefined,
+      clientActive: Boolean(data.clientActive),
+      callerOriginAllowed: typeof data.callerOriginAllowed === 'boolean' ? data.callerOriginAllowed : undefined,
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export async function checkLocalAgentStatus(
   agentUrl: string,
   token: string,
@@ -17,7 +39,7 @@ export async function checkLocalAgentStatus(
     return {
       connected: false,
       url: cleanUrl,
-      error: 'Informe o Token de Pareamento ou abra o atalho "Jarvis Central" gerado no seu PC.',
+      error: 'Informe o Token de Pareamento ou execute Conectar-Jarvis.bat no seu PC.',
       lastCheckedAt: new Date().toISOString(),
     };
   }
@@ -42,7 +64,7 @@ export async function checkLocalAgentStatus(
     return {
       connected: true,
       url: cleanUrl,
-      version: String(data.version || '5.2.0'),
+      version: String(data.version || '5.6.0'),
       platform: String(data.platform || ''),
       hostname: String(data.hostname || ''),
       username: String(data.username || ''),
@@ -81,13 +103,85 @@ export async function checkLocalAgentStatus(
       lastCheckedAt: new Date().toISOString(),
     };
   } catch {
+    const health = await probeLocalAgentHealth(cleanUrl);
+    const originHint = typeof window !== 'undefined' ? window.location.origin : '';
+    const diagnostic = health.ok
+      ? `Agente ativo em 127.0.0.1:8765 (v${health.version || '?'}), mas a resposta de /status foi bloqueada por CORS/origem (${originHint}). Baixe o ZIP v5.6 e execute Conectar-Jarvis.bat para liberar esta conta automaticamente.`
+      : 'Agente local não respondeu em 127.0.0.1:8765. Execute Conectar-Jarvis.bat no PC. Se já estiver rodando, libere "Acesso à rede local" neste site no ícone à esquerda da URL do Chrome.';
     return {
       connected: false,
       url: cleanUrl,
-      error:
-        'Agente local não detectado em 127.0.0.1:8765. Baixe o ZIP e execute instalar-autostart-windows.bat no seu PC.',
+      error: diagnostic,
       lastCheckedAt: new Date().toISOString(),
     };
+  }
+}
+
+export async function claimLocalAgentPair(
+  agentUrl: string,
+  cockpitUrl?: string
+): Promise<{
+  ok: boolean;
+  token?: string;
+  url?: string;
+  error?: string;
+}> {
+  const cleanUrl = agentUrl.replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${cleanUrl}/pair/claim`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        client: 'jarvis-cockpit',
+        ...(cockpitUrl ? { cockpitUrl } : {}),
+      }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      token?: string;
+      url?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok || !data.token) {
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    return {
+      ok: true,
+      token: String(data.token).trim(),
+      url: data.url ? String(data.url).trim() : cleanUrl,
+    };
+  } catch {
+    return { ok: false, error: 'Agente local offline ou bloqueado em 127.0.0.1:8765.' };
+  }
+}
+
+export async function syncLocalAgentCockpitUrl(
+  agentUrl: string,
+  token: string,
+  cockpitUrl: string
+): Promise<{ ok: boolean; cockpitUrl?: string; error?: string }> {
+  const cleanUrl = agentUrl.replace(/\/+$/, '');
+  if (!token.trim()) {
+    return { ok: false, error: 'Agente não pareado.' };
+  }
+  try {
+    const res = await fetch(`${cleanUrl}/pair/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token.trim()}`,
+      },
+      body: JSON.stringify({ cockpitUrl }),
+    });
+    const data = (await res.json()) as { ok?: boolean; cockpitUrl?: string; error?: string };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, cockpitUrl: data.cockpitUrl };
+  } catch {
+    return { ok: false, error: 'Não foi possível sincronizar a URL com 127.0.0.1:8765.' };
   }
 }
 

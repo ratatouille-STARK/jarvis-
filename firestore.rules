@@ -197,7 +197,7 @@ service cloud.firestore {
         && data.title is string
         && data.title.size() >= 1
         && data.title.size() <= 160
-        && data.category in ['files', 'browser', 'optimize', 'blender', 'download', 'system', 'git', 'vision_input', 'mcp', 'mission', 'studio', 'reverse_eng', 'evolution']
+        && data.category in ['files', 'browser', 'chrome_control', 'optimize', 'blender', 'download', 'system', 'git', 'vision_input', 'mcp', 'mission', 'studio', 'reverse_eng', 'evolution']
         && data.riskLevel in ['low', 'medium', 'high']
         && data.decision in ['Autorizado', 'Negado', 'Falha']
         && data.target is string

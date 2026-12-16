@@ -1,8 +1,41 @@
 import JSZip from 'jszip';
 
-const DEFAULT_COCKPIT_URL = 'https://ais-pre-pq6n3o4qryo3mmstqcnldn-587380525985.us-east1.run.app';
-const DEV_COCKPIT_ORIGIN = 'https://ais-dev-pq6n3o4qryo3mmstqcnldn-587380525985.us-east1.run.app';
-const PRE_COCKPIT_ORIGIN = 'https://ais-pre-pq6n3o4qryo3mmstqcnldn-587380525985.us-east1.run.app';
+export const AI_STUDIO_APP_URL =
+  'https://aistudio.google.com/apps/6e967b23-a860-4e1e-b060-1b37d44269db?showAssistant=true&showPreview=true&fullscreenApplet=true';
+const DEFAULT_COCKPIT_URL = AI_STUDIO_APP_URL;
+const DEV_COCKPIT_ORIGIN = 'https://ais-dev-4z3lnrmmv6jzbtepbjjt27-512985079947.us-west2.run.app';
+const PRE_COCKPIT_ORIGIN = 'https://ais-pre-4z3lnrmmv6jzbtepbjjt27-512985079947.us-west2.run.app';
+
+export function isValidAiStudioAppUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  try {
+    const parsed = new URL(raw.trim().split('#')[0]);
+    if (parsed.hostname === 'aistudio.google.com' && parsed.pathname.startsWith('/apps/')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function detectInitialAiStudioAppUrl(): string {
+  try {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('jarvis_ai_studio_app_url');
+      if (isValidAiStudioAppUrl(saved)) return saved.trim().split('#')[0];
+      if (typeof document !== 'undefined' && isValidAiStudioAppUrl(document.referrer)) {
+        return document.referrer.trim().split('#')[0];
+      }
+      if (isValidAiStudioAppUrl(window.location.href)) {
+        return window.location.href.trim().split('#')[0];
+      }
+    }
+  } catch {
+    // Ignora
+  }
+  return AI_STUDIO_APP_URL;
+}
 
 const WINDOWS_VOICE_DAEMON_PS1 = `# Jarvis Local Wake-Word Listener (100% offline via Windows SAPI / .NET System.Speech)
 $ErrorActionPreference = 'Stop'
@@ -117,7 +150,9 @@ const TOKEN_FILE = path.join(__dirname, '.jarvis-token');
 const CONFIG_FILE = path.join(os.homedir(), '.jarvis-agent-config.json');
 const LOCAL_CONFIG_FILE = path.join(__dirname, '.jarvis-agent-config.json');
 const BOOT_LOCK_FILE = path.join(os.tmpdir(), 'jarvis_boot_greeted.lock');
-const AGENT_VERSION = '5.2.0';
+const PAIR_WINDOW_FILE = path.join(__dirname, '.jarvis-pair-window');
+const AGENT_STARTED_AT = Date.now();
+const AGENT_VERSION = '5.6.0';
 
 const DEFAULT_ALLOWED_ORIGINS = new Set([
   '${DEV_COCKPIT_ORIGIN}',
@@ -145,6 +180,7 @@ let cachedFfmpegInstalled = false;
 let cachedPythonInstalled = false;
 let cachedYtDlpInstalled = false;
 let cachedAutostartInstalled = false;
+let cachedChromeDetected = false;
 let cachedGpuName = 'GPU Integrada / Padrão';
 let cachedDiskFreeGb = 0;
 let cachedDiskTotalGb = 0;
@@ -164,11 +200,8 @@ let lastWakeEventId = '';
 let lastWakeAt = 0;
 let lastWakePhrase = '';
 let lastClientPollAt = 0;
+let lastPairClaimAt = 0;
 let lastBrowserWakeLaunchAt = 0;
-
-// Auth brute-force guard
-let failedAuthCount = 0;
-let authLockedUntil = 0;
 
 // Chrome Extension Bridge state
 let chromeBridgeLastPollAt = 0;
@@ -237,6 +270,38 @@ Add-Type -AssemblyName System.Windows.Forms
   throw new Error('Extensão Chrome Bridge não conectada e fallback não disponível para: ' + command);
 }
 
+function isLocalOrigin(origin) {
+  return /^https?:\\/\\/(localhost|127\\.0\\.0\\.1)(:\\d+)?$/i.test(String(origin || '').trim());
+}
+
+function isAiStudioRuntimeOrigin(origin) {
+  return /^https:\\/\\/ais-(dev|pre)-[a-z0-9-]+(?:\\.[a-z0-9-]+)*\\.run\\.app$/i.test(String(origin || '').trim());
+}
+
+function isSafeAiStudioOrLocalCockpitUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').split('#')[0].trim());
+    if (u.hostname === 'aistudio.google.com' && u.pathname.startsWith('/apps/')) return true;
+    if ((u.hostname === 'localhost' || u.hostname === '127.0.0.1') && (u.protocol === 'http:' || u.protocol === 'https:')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedOrigin(origin) {
+  const clean = String(origin || '').trim();
+  if (!clean) return false;
+  if (clean.startsWith('chrome-extension://')) return true;
+  if (DEFAULT_ALLOWED_ORIGINS.has(clean)) return true;
+  if (Array.isArray(runtimeConfig.allowedOrigins) && runtimeConfig.allowedOrigins.includes(clean)) return true;
+  if (isLocalOrigin(clean)) return true;
+  if (isAiStudioRuntimeOrigin(clean)) return true;
+  return false;
+}
+
 async function loadRuntimeConfig() {
   for (const candidate of [LOCAL_CONFIG_FILE, CONFIG_FILE]) {
     try {
@@ -244,12 +309,20 @@ async function loadRuntimeConfig() {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         if (typeof parsed.cockpitUrl === 'string' && /^https?:\\/\\//i.test(parsed.cockpitUrl)) {
-          runtimeConfig.cockpitUrl = parsed.cockpitUrl.trim();
+          let nextUrl = parsed.cockpitUrl.trim();
           try {
-            DEFAULT_ALLOWED_ORIGINS.add(new URL(runtimeConfig.cockpitUrl).origin);
+            const parsedUrl = new URL(nextUrl);
+            if (parsedUrl.hostname.endsWith('.run.app')) {
+              nextUrl = '${AI_STUDIO_APP_URL}';
+            }
+            DEFAULT_ALLOWED_ORIGINS.add(parsedUrl.origin);
           } catch {
             // Ignora
           }
+          runtimeConfig.cockpitUrl = nextUrl;
+          try {
+            DEFAULT_ALLOWED_ORIGINS.add(new URL(nextUrl).origin);
+          } catch {}
         }
         if (Array.isArray(parsed.allowedOrigins)) {
           for (const orig of parsed.allowedOrigins) {
@@ -592,7 +665,15 @@ async function openCockpitAppWindow(token, withWake) {
   if (now - lastBrowserWakeLaunchAt < 5000) return;
   lastBrowserWakeLaunchAt = now;
 
-  const base = runtimeConfig.cockpitUrl.split('#')[0];
+  let base = runtimeConfig.cockpitUrl.split('#')[0];
+  try {
+    if (new URL(base).hostname.endsWith('.run.app')) {
+      base = '${AI_STUDIO_APP_URL}';
+    }
+  } catch {}
+  try {
+    await fs.writeFile(PAIR_WINDOW_FILE, String(Date.now() + 15 * 60 * 1000));
+  } catch {}
   const hashParts = [
     'jarvis_pair=' + encodeURIComponent(token),
     'jarvis_url=' + encodeURIComponent('http://' + HOST + ':' + PORT),
@@ -601,16 +682,21 @@ async function openCockpitAppWindow(token, withWake) {
   const fullUrl = base + '#' + hashParts.join('&');
 
   if (process.platform === 'win32') {
-    const edgeCandidates = [
-      'C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe',
-      'C:\\\\Program Files\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe',
-    ];
-    for (const exe of edgeCandidates) {
-      if (fsSync.existsSync(exe)) {
-        const child = spawn(exe, ['--app=' + fullUrl], { detached: true, stdio: 'ignore', windowsHide: false });
-        child.unref();
-        return;
-      }
+    try {
+      const psCmd = 'Start-Process -FilePath $env:JARVIS_PAIR_URL';
+      const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
+      await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+        {
+          timeout: 6000,
+          windowsHide: true,
+          env: { ...process.env, JARVIS_PAIR_URL: fullUrl },
+        }
+      );
+      return;
+    } catch {
+      // Fallback via rundll32
     }
   }
   await openUrlInBrowser(fullUrl).catch(() => {});
@@ -647,7 +733,27 @@ async function checkBinaryInstalled(bin, args = ['--version']) {
 async function checkWindowsAutostartInstalled() {
   if (process.platform !== 'win32') return false;
   try {
-    await execFileAsync('schtasks', ['/Query', '/TN', 'JarvisLocalAgent'], { timeout: 3000 });
+    await execFileAsync('schtasks', ['/Query', '/TN', 'JarvisLocalAgent'], { timeout: 3000, windowsHide: true });
+    return true;
+  } catch {
+    // Fallback: verifica pasta Inicializar ou registro HKCU Run
+  }
+  const startupVbs = path.join(
+    process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
+    'Microsoft',
+    'Windows',
+    'Start Menu',
+    'Programs',
+    'Startup',
+    'JarvisLocalAgent.vbs'
+  );
+  if (fsSync.existsSync(startupVbs)) return true;
+  try {
+    await execFileAsync(
+      'reg',
+      ['query', 'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run', '/v', 'JarvisLocalAgent'],
+      { timeout: 3000, windowsHide: true }
+    );
     return true;
   } catch {
     return false;
@@ -682,6 +788,22 @@ async function refreshSystemProbes() {
     (await checkBinaryInstalled('py', ['--version']));
   cachedYtDlpInstalled = await checkBinaryInstalled('yt-dlp', ['--version']);
   cachedAutostartInstalled = await checkWindowsAutostartInstalled();
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    cachedChromeDetected = [
+      localAppData ? path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe') : '',
+      'C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe',
+      'C:\\\\Program Files (x86)\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe',
+      'C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe',
+      'C:\\\\Program Files\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe',
+    ]
+      .filter(Boolean)
+      .some((p) => fsSync.existsSync(p));
+  } else {
+    cachedChromeDetected =
+      (await checkBinaryInstalled('google-chrome', ['--version'])) ||
+      (await checkBinaryInstalled('chromium', ['--version']));
+  }
 
   try {
     if (typeof fs.statfs === 'function') {
@@ -752,7 +874,7 @@ try {
   if ($pt) { $synth.SelectVoice($pt.VoiceInfo.Name) }
   $synth.Rate = 1
   $synth.Volume = 92
-  $synth.Speak('Jarvis iniciado e 100% pronto para uso.')
+  $synth.Speak('Agente local do Jarvis ativo na porta 8765.')
   $synth.Dispose()
 } catch {}
 \`;
@@ -1710,7 +1832,6 @@ function isAllowedHostHeader(hostHeader) {
 async function main() {
   await loadRuntimeConfig();
   const token = await getOrCreateToken();
-  await refreshSystemProbes();
 
   const server = http.createServer(async (req, res) => {
     if (!isAllowedHostHeader(req.headers.host)) {
@@ -1720,9 +1841,8 @@ async function main() {
     }
 
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-    const isExtensionOrigin = origin.startsWith('chrome-extension://');
     if (origin) {
-      if (!DEFAULT_ALLOWED_ORIGINS.has(origin) && !isExtensionOrigin) {
+      if (!isTrustedOrigin(origin)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'Origem nao autorizada na allowlist do Agente Local.' }));
         return;
@@ -1732,6 +1852,7 @@ async function main() {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
       res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      res.setHeader('Access-Control-Max-Age', '600');
     }
 
     if (req.method === 'OPTIONS') {
@@ -1743,33 +1864,110 @@ async function main() {
     const urlObj = new URL(req.url || '/', \`http://127.0.0.1:\${PORT}\`);
 
     if (req.method === 'GET' && urlObj.pathname === '/health') {
+      const clientActive = Date.now() - Math.max(lastClientPollAt, lastPairClaimAt) < 12000;
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, service: 'jarvis-pc-agent', version: AGENT_VERSION }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: 'jarvis-pc-agent',
+          version: AGENT_VERSION,
+          clientActive,
+          callerOriginAllowed: origin ? isTrustedOrigin(origin) : true,
+        })
+      );
       return;
     }
 
-    if (Date.now() < authLockedUntil) {
-      res.writeHead(429, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Muitas tentativas invalidas. Aguarde 60s.' }));
+    if (req.method === 'POST' && urlObj.pathname === '/pair/claim') {
+      const originAllowed = Boolean(origin) && !origin.startsWith('chrome-extension://') && isTrustedOrigin(origin);
+      if (!originAllowed) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Origem nao autorizada para pareamento automatico.' }));
+        return;
+      }
+      let windowValid = Date.now() - AGENT_STARTED_AT < 10 * 60 * 1000;
+      try {
+        const until = Number(fsSync.readFileSync(PAIR_WINDOW_FILE, 'utf8').trim());
+        if (Number.isFinite(until) && until > Date.now()) {
+          windowValid = true;
+        }
+      } catch {}
+      if (!windowValid) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Janela de pareamento expirada. Execute Conectar-Jarvis.bat para reabrir.' }));
+        return;
+      }
+
+      let configChanged = false;
+      if (!DEFAULT_ALLOWED_ORIGINS.has(origin)) {
+        DEFAULT_ALLOWED_ORIGINS.add(origin);
+        configChanged = true;
+      }
+      try {
+        const parsed = await readJsonBody(req);
+        if (typeof parsed?.cockpitUrl === 'string' && isSafeAiStudioOrLocalCockpitUrl(parsed.cockpitUrl)) {
+          const cleanNewUrl = parsed.cockpitUrl.trim().split('#')[0];
+          if (cleanNewUrl !== runtimeConfig.cockpitUrl) {
+            runtimeConfig.cockpitUrl = cleanNewUrl;
+            configChanged = true;
+          }
+        }
+      } catch {
+        // Corpo JSON opcional
+      }
+      if (configChanged) {
+        void saveRuntimeConfig();
+      }
+      lastPairClaimAt = Date.now();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          token,
+          url: 'http://' + HOST + ':' + PORT,
+          version: AGENT_VERSION,
+          cockpitUrl: runtimeConfig.cockpitUrl,
+        })
+      );
       return;
     }
 
     const authHeader = req.headers.authorization || '';
     const supplied = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!constantTimeEquals(supplied, token)) {
-      failedAuthCount += 1;
-      if (failedAuthCount >= 6) {
-        authLockedUntil = Date.now() + 60_000;
-        failedAuthCount = 0;
-      }
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'Token de pareamento invalido ou ausente.' }));
       return;
     }
-    failedAuthCount = 0;
+
+    if (req.method === 'POST' && urlObj.pathname === '/pair/config') {
+      try {
+        const parsed = await readJsonBody(req);
+        let updated = false;
+        if (typeof parsed?.cockpitUrl === 'string' && isSafeAiStudioOrLocalCockpitUrl(parsed.cockpitUrl)) {
+          runtimeConfig.cockpitUrl = parsed.cockpitUrl.trim().split('#')[0];
+          updated = true;
+        }
+        if (origin && isTrustedOrigin(origin) && !DEFAULT_ALLOWED_ORIGINS.has(origin)) {
+          DEFAULT_ALLOWED_ORIGINS.add(origin);
+          updated = true;
+        }
+        if (updated) {
+          await saveRuntimeConfig();
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, cockpitUrl: runtimeConfig.cockpitUrl }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
+    }
 
     if (req.method === 'GET' && urlObj.pathname === '/status') {
-      lastClientPollAt = Date.now();
+      if (origin && urlObj.searchParams.get('cli') !== '1') {
+        lastClientPollAt = Date.now();
+      }
       if (urlObj.searchParams.get('refresh') === '1') {
         await refreshSystemProbes();
       }
@@ -1798,7 +1996,7 @@ async function main() {
           pythonInstalled: cachedPythonInstalled,
           ytDlpInstalled: cachedYtDlpInstalled,
           gitInstalled: cachedGitInstalled,
-          chromeDetected: true,
+          chromeDetected: cachedChromeDetected || Date.now() - chromeBridgeLastPollAt < 9000,
           chromeBridgeConnected: Date.now() - chromeBridgeLastPollAt < 9000,
           mcpStdioSupported: true,
           missionWhitelist: [bases.Jarvis_Workspace, bases.Projetos],
@@ -1923,9 +2121,11 @@ Write-Output "$($targetW)x$($targetH)"
     if (req.method === 'POST' && urlObj.pathname === '/wake-control') {
       try {
         const parsed = await readJsonBody(req);
-        if (typeof parsed.cockpitUrl === 'string' && /^https?:\\/\\//i.test(parsed.cockpitUrl)) {
-          runtimeConfig.cockpitUrl = parsed.cockpitUrl.trim();
-          DEFAULT_ALLOWED_ORIGINS.add(new URL(runtimeConfig.cockpitUrl).origin);
+        if (typeof parsed.cockpitUrl === 'string' && isSafeAiStudioOrLocalCockpitUrl(parsed.cockpitUrl)) {
+          runtimeConfig.cockpitUrl = parsed.cockpitUrl.trim().split('#')[0];
+        }
+        if (origin && isTrustedOrigin(origin)) {
+          DEFAULT_ALLOWED_ORIGINS.add(origin);
         }
         if (typeof parsed.enabled === 'boolean') {
           runtimeConfig.wakeEnabled = parsed.enabled;
@@ -2052,6 +2252,17 @@ Write-Output "$($targetW)x$($targetH)"
     res.end(JSON.stringify({ ok: false, error: 'Rota nao encontrada.' }));
   });
 
+  server.on('error', (err) => {
+    const code = err && typeof err === 'object' && 'code' in err ? String(err.code) : '';
+    if (code === 'EADDRINUSE') {
+      console.error('ERRO FATAL: A porta ' + PORT + ' em ' + HOST + ' ja esta ocupada por outro processo.');
+      console.error('Execute Conectar-Jarvis.bat para encerrar o processo travado e liberar a porta.');
+    } else {
+      console.error('ERRO FATAL no servidor HTTP local:', err);
+    }
+    process.exit(1);
+  });
+
   server.listen(PORT, HOST, () => {
     console.log('======================================================');
     console.log('  JARVIS v' + AGENT_VERSION + ' - AGENTE LOCAL SANDBOX + VOZ NATIVA');
@@ -2061,12 +2272,22 @@ Write-Output "$($targetW)x$($targetH)"
     console.log('  ' + token);
     console.log('======================================================');
 
+    void refreshSystemProbes().catch((err) => {
+      console.warn('Aviso ao sondar hardware em segundo plano:', err instanceof Error ? err.message : String(err));
+    });
     if (runtimeConfig.wakeEnabled) {
       startWindowsWakeDaemon(token);
     }
     void speakWindowsBootGreeting();
   });
 
+  process.on('uncaughtException', (err) => {
+    console.error('Excecao nao tratada no agente:', err);
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('Promise rejeitada no agente:', reason);
+  });
   process.on('SIGINT', () => {
     stopWindowsWakeDaemon();
     process.exit(0);
@@ -2140,17 +2361,17 @@ async function launchLoop() {
     }
 
     const startedAt = Date.now();
-    const outStream = fs.createWriteStream(LOG_PATH, { flags: 'a' });
+    const outFd = fs.openSync(LOG_PATH, 'a');
     const child = spawn(process.execPath, [AGENT_PATH], {
       cwd: __dirname,
       windowsHide: true,
-      stdio: ['ignore', outStream, outStream],
+      stdio: ['ignore', outFd, outFd],
     });
     activeChild = child;
 
     child.on('exit', (code) => {
       activeChild = null;
-      outStream.end();
+      try { fs.closeSync(outFd); } catch {}
       if (fs.existsSync(STOP_FLAG)) {
         process.exit(0);
       }
@@ -2181,20 +2402,40 @@ const HIDDEN_VBS = `Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 baseDir = fso.GetParentFolderName(WScript.ScriptFullName)
 shell.CurrentDirectory = baseDir
-shell.Run "node """ & baseDir & "\\agent-watchdog.mjs""", 0, False
+nodeBin = "node"
+pfNode = "C:\\Program Files\\nodejs\\node.exe"
+pf86Node = "C:\\Program Files (x86)\\nodejs\\node.exe"
+If fso.FileExists(pfNode) Then
+  nodeBin = """" & pfNode & """"
+ElseIf fso.FileExists(pf86Node) Then
+  nodeBin = """" & pf86Node & """"
+End If
+shell.Run nodeBin & " """ & baseDir & "\\agent-watchdog.mjs""", 0, False
 `;
 
 const START_BAT = `@echo off
-title Jarvis v5.2 - Agente Local Sandbox
+title Jarvis v5.6 - Agente Local Sandbox (Diagnostico)
 cd /d "%~dp0"
-where node >nul 2>nul
-if %errorlevel% neq 0 (
-  echo Node.js nao encontrado! Baixe a versao LTS em https://nodejs.org
-  pause
-  exit /b 1
-)
-node agent.mjs
+
+set "NODE_EXE="
+if exist "%ProgramFiles%\\nodejs\\node.exe" set "NODE_EXE=%ProgramFiles%\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "C:\\Program Files\\nodejs\\node.exe" set "NODE_EXE=C:\\Program Files\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "%ProgramFiles(x86)%\\nodejs\\node.exe" set "NODE_EXE=%ProgramFiles(x86)%\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "%LOCALAPPDATA%\\Programs\\nodejs\\node.exe" set "NODE_EXE=%LOCALAPPDATA%\\Programs\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" for %%I in (node.exe) do set "NODE_EXE=%%~$PATH:I"
+
+if "%NODE_EXE%"=="" goto :no_node
+
+"%NODE_EXE%" "%~dp0agent.mjs"
+echo.
+echo [AVISO] O processo do agente encerrou com codigo %errorlevel%.
 pause
+exit /b 0
+
+:no_node
+echo [ERRO] Node.js nao encontrado! Baixe a versao LTS em https://nodejs.org
+pause
+exit /b 1
 `;
 
 const START_SH = `#!/usr/bin/env bash
@@ -2206,115 +2447,618 @@ fi
 node agent.mjs
 `;
 
-function buildInstallAutostartBat(cockpitUrl: string, cockpitOrigin: string): string {
-  const cleanUrl = cockpitUrl.split('#')[0];
-  const nodeBootstrap = [
-    "const fs=require('fs'),c=require('crypto'),p=require('path'),os=require('os'),cp=require('child_process');",
-    "const cwd=process.cwd(),tf=p.join(cwd,'.jarvis-token');",
-    "let tok='';try{tok=fs.readFileSync(tf,'utf8').trim();}catch{}",
-    "if(tok.length<32){tok=c.randomBytes(24).toString('hex');fs.writeFileSync(tf,tok,{mode:0o600});}",
-    `const cfg={cockpitUrl:${JSON.stringify(cleanUrl)},allowedOrigins:[${JSON.stringify(DEV_COCKPIT_ORIGIN)},${JSON.stringify(PRE_COCKPIT_ORIGIN)},${JSON.stringify(cockpitOrigin)},'http://localhost:3000','http://127.0.0.1:3000'],wakeEnabled:true,bootVoiceEnabled:true};`,
-    "fs.writeFileSync(p.join(cwd,'.jarvis-agent-config.json'),JSON.stringify(cfg,null,2));",
-    "fs.writeFileSync(p.join(os.homedir(),'.jarvis-agent-config.json'),JSON.stringify(cfg,null,2));",
-    "const extDir=p.join(cwd,'chrome-extension');try{fs.mkdirSync(extDir,{recursive:true});fs.writeFileSync(p.join(extDir,'bridge-config.js'),'globalThis.JARVIS_BRIDGE_CONFIG = '+JSON.stringify({url:'http://127.0.0.1:8765',token:tok})+';\\n');}catch{}",
-    `const pairUrl=${JSON.stringify(cleanUrl)}+'#jarvis_pair='+encodeURIComponent(tok)+'&jarvis_url='+encodeURIComponent('http://127.0.0.1:8765')+'&jarvis_wake=1';`,
-    "const psLines=[",
-    "  '$ws = New-Object -ComObject WScript.Shell',",
-    "  '$desk = [Environment]::GetFolderPath(\"Desktop\")',",
-    "  '$lnk = $ws.CreateShortcut((Join-Path $desk \"Jarvis Central.lnk\"))',",
-    "  '$edge = \"C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe\"',",
-    "  'if (!(Test-Path $edge)) { $edge = \"C:\\\\Program Files\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe\" }',",
-    "  'if (!(Test-Path $edge)) { $edge = \"C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\" }',",
-    "  'if (Test-Path $edge) { $lnk.TargetPath = $edge; $lnk.Arguments = \"--app=\"\"\" + '+JSON.stringify(pairUrl)+' + \"\"\"\" } else { $lnk.TargetPath = '+JSON.stringify(pairUrl)+' }',",
-    "  '$lnk.Description = \"Jarvis Central de Controle (Pareamento Automatico)\"',",
-    "  '$lnk.Save()'",
-    "].join('\\n');",
-    "const b64=Buffer.from(psLines,'utf16le').toString('base64');",
-    "cp.execFileSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',b64],{stdio:'inherit'});",
-  ].join('');
+function resolveExternalCockpitUrl(cockpitUrl?: string): string {
+  if (!cockpitUrl || !/^https?:\/\//i.test(cockpitUrl)) return AI_STUDIO_APP_URL;
+  try {
+    const parsed = new URL(cockpitUrl.split('#')[0]);
+    if (parsed.hostname.endsWith('.run.app')) {
+      return AI_STUDIO_APP_URL;
+    }
+    if (parsed.hostname === 'aistudio.google.com') {
+      if (parsed.pathname.startsWith('/apps/')) {
+        return parsed.toString();
+      }
+      return AI_STUDIO_APP_URL;
+    }
+    return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname);
+  } catch {
+    return AI_STUDIO_APP_URL;
+  }
+}
 
-  return `@echo off
-setlocal EnableDelayedExpansion
-title Jarvis v5.2 - Instalador Automatico em Segundo Plano
-cd /d "%~dp0"
+function buildSetupJarvisMjs(cockpitUrl: string, cockpitOrigin: string): string {
+  const cleanUrl = resolveExternalCockpitUrl(cockpitUrl);
+  return `import fs from 'node:fs';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-where node >nul 2>nul
-if %errorlevel% neq 0 (
-  echo [ERRO] Node.js nao encontrado neste PC. Instale em https://nodejs.org e execute novamente.
-  pause
-  exit /b 1
-)
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const tokenFile = path.join(__dirname, '.jarvis-token');
 
-echo [0/4] Encerrando instancia anterior do agente (se estiver ativa)...
-echo.>"%cd%\\.jarvis-stop"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$dir = (Get-Location).Path.ToLower(); Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'node.exe' -or $_.Name -eq 'powershell.exe') -and $_.CommandLine -and $_.CommandLine.ToLower().Contains($dir) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>nul
-if exist ".jarvis-stop" del /f /q ".jarvis-stop" >nul 2>nul
+let token = '';
+try {
+  token = fs.readFileSync(tokenFile, 'utf8').trim();
+} catch {
+  token = '';
+}
+if (token.length < 32) {
+  token = crypto.randomBytes(24).toString('hex');
+  fs.writeFileSync(tokenFile, token, { mode: 0o600 });
+}
 
-echo [1/4] Preparando token, configuracao, Chrome Bridge e atalho "Jarvis Central"...
-node -e "${nodeBootstrap.replace(/"/g, '\\"')}"
-if %errorlevel% neq 0 (
-  echo [AVISO] Falha parcial ao gerar configuracao ou atalho na Area de Trabalho.
-)
+const config = {
+  cockpitUrl: ${JSON.stringify(cleanUrl)},
+  allowedOrigins: Array.from(
+    new Set([
+      ${JSON.stringify(DEV_COCKPIT_ORIGIN)},
+      ${JSON.stringify(PRE_COCKPIT_ORIGIN)},
+      ${JSON.stringify(cockpitOrigin)},
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+    ])
+  ),
+  wakeEnabled: true,
+  bootVoiceEnabled: true,
+};
 
-echo [2/4] Registrando inicio automatico silencioso no Windows (Agendador de Tarefas)...
-schtasks /Create /TN "JarvisLocalAgent" /TR "wscript.exe \\"%~dp0iniciar-oculto.vbs\\"" /SC ONLOGON /RL LIMITED /F >nul
-if %errorlevel% neq 0 (
-  echo [AVISO] Nao foi possivel registrar tarefa agendada automaticamente. Tente executar como Administrador se desejar autostart.
-) else (
-  echo Autostart "JarvisLocalAgent" instalado com sucesso!
-)
+fs.writeFileSync(path.join(__dirname, '.jarvis-agent-config.json'), JSON.stringify(config, null, 2));
+fs.writeFileSync(path.join(os.homedir(), '.jarvis-agent-config.json'), JSON.stringify(config, null, 2));
 
-echo [3/4] Iniciando Jarvis v5.2 oculto em segundo plano agora...
-if exist ".jarvis-stop" del /f /q ".jarvis-stop"
-start "" wscript.exe "%~dp0iniciar-oculto.vbs"
+const pairWindowFile = path.join(__dirname, '.jarvis-pair-window');
+fs.writeFileSync(pairWindowFile, String(Date.now() + 15 * 60 * 1000), 'utf8');
 
-echo.
-echo ====================================================================
-echo  JARVIS v5.2 INSTALADO COM SUCESSO!
-echo  - Rodando oculto em segundo plano (sem janela preta aberta)
-echo  - Atalho "Jarvis Central" criado na Area de Trabalho com pareamento + voz auto
-echo  - Extensao Chrome Bridge pre-configurada em chrome-extension\\
-echo    (opcional: carregue em chrome://extensions para auto-pular anuncios no YouTube)
-echo ====================================================================
-pause
+const extDir = path.join(__dirname, 'chrome-extension');
+fs.mkdirSync(extDir, { recursive: true });
+fs.writeFileSync(
+  path.join(extDir, 'bridge-config.js'),
+  'globalThis.JARVIS_BRIDGE_CONFIG = ' +
+    JSON.stringify({ url: 'http://127.0.0.1:8765', token }) +
+    ';\\n'
+);
+
+// Garante iniciar-oculto.vbs com o caminho exato do Node.js usado neste PC
+if (process.platform === 'win32') {
+  const vbsContent = [
+    'Set fso = CreateObject("Scripting.FileSystemObject")',
+    'Set shell = CreateObject("WScript.Shell")',
+    'baseDir = fso.GetParentFolderName(WScript.ScriptFullName)',
+    'shell.CurrentDirectory = baseDir',
+    'nodeBin = ' + JSON.stringify('"' + process.execPath + '"'),
+    'If Not fso.FileExists(' + JSON.stringify(process.execPath) + ') Then nodeBin = "node"',
+    'shell.Run nodeBin & " """ & baseDir & "\\\\agent-watchdog.mjs""", 0, False',
+  ].join('\\r\\n') + '\\r\\n';
+  fs.writeFileSync(path.join(__dirname, 'iniciar-oculto.vbs'), vbsContent, 'utf8');
+
+  try {
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    const startupDir = path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
+    fs.mkdirSync(startupDir, { recursive: true });
+    const startupWrapper = [
+      'Set fso = CreateObject("Scripting.FileSystemObject")',
+      'Set shell = CreateObject("WScript.Shell")',
+      'targetVbs = ' + JSON.stringify(path.join(__dirname, 'iniciar-oculto.vbs')),
+      'If fso.FileExists(targetVbs) Then',
+      '  shell.Run "wscript.exe """ & targetVbs & """", 0, False',
+      'End If',
+    ].join('\\r\\n') + '\\r\\n';
+    fs.writeFileSync(path.join(startupDir, 'JarvisLocalAgent.vbs'), startupWrapper, 'utf8');
+  } catch {
+    // Opcional se pasta Startup nao existir
+  }
+}
+
+const launcherBatPath = path.join(__dirname, 'Conectar-Jarvis.bat');
+
+if (process.platform === 'win32') {
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    '$launcherBat = $env:JARVIS_LAUNCHER_BAT',
+    '$agentDir = $env:JARVIS_AGENT_DIR',
+    "if (-not $launcherBat) { throw 'JARVIS_LAUNCHER_BAT ausente.' }",
+    '$candidates = @(',
+    "  (Join-Path $env:LOCALAPPDATA 'Google\\\\Chrome\\\\Application\\\\chrome.exe'),",
+    "  'C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe',",
+    "  'C:\\\\Program Files (x86)\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe',",
+    "  'C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe',",
+    "  'C:\\\\Program Files\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe'",
+    ')',
+    '$iconExe = $null',
+    'foreach ($p in $candidates) {',
+    '  if ($p -and (Test-Path -LiteralPath $p)) { $iconExe = $p; break }',
+    '}',
+    "$desk = [Environment]::GetFolderPath('Desktop')",
+    "if (-not $desk -or -not (Test-Path -LiteralPath $desk)) { $desk = Join-Path $env:USERPROFILE 'Desktop' }",
+    "if (-not (Test-Path -LiteralPath $desk)) { New-Item -ItemType Directory -Path $desk -Force | Out-Null }",
+    "$lnkPath = Join-Path $desk 'Jarvis Central.lnk'",
+    '$ws = New-Object -ComObject WScript.Shell',
+    '$lnk = $ws.CreateShortcut($lnkPath)',
+    '$lnk.TargetPath = $launcherBat',
+    '$lnk.Arguments = ""',
+    '$lnk.WorkingDirectory = $agentDir',
+    '$lnk.WindowStyle = 1',
+    'if ($iconExe) { $lnk.IconLocation = "$iconExe,0" }',
+    "$lnk.Description = 'Conectar Jarvis v5.6 (inicia agente 8765 e conecta sua aba ou abre AI Studio)'",
+    '$lnk.Save()',
+    'Write-Output ("ATALHO_OK:" + $lnkPath)',
+  ].join('\\n');
+
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    {
+      stdio: 'inherit',
+      env: { ...process.env, JARVIS_LAUNCHER_BAT: launcherBatPath, JARVIS_AGENT_DIR: __dirname },
+    }
+  );
+}
 `;
 }
 
-function buildPairBrowserBat(cockpitUrl: string): string {
-  const cleanUrl = cockpitUrl.split('#')[0];
-  const script = `const fs=require('fs'),cp=require('child_process');const tok=fs.readFileSync('.jarvis-token','utf8').trim();const u=${JSON.stringify(cleanUrl)}+'#jarvis_pair='+encodeURIComponent(tok)+'&jarvis_url='+encodeURIComponent('http://127.0.0.1:8765')+'&jarvis_wake=1';cp.execFile('rundll32.exe',['url.dll,FileProtocolHandler',u]);`;
+function buildConnectJarvisMjs(cockpitUrl: string): string {
+  const cleanUrl = resolveExternalCockpitUrl(cockpitUrl);
+  return `import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.JARVIS_PORT || 8765);
+const STOP_FLAG = path.join(__dirname, '.jarvis-stop');
+const LOG_PATH = path.join(__dirname, 'jarvis-agent.log');
+const noOpenBrowser = process.argv.includes('--no-open');
+const forceOpenBrowser = process.argv.includes('--force-open');
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function getHealthInfo() {
+  return new Promise((resolve) => {
+    const req = http.get('http://127.0.0.1:' + PORT + '/health', { timeout: 1200 }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(body || '{}');
+          resolve({
+            ok: res.statusCode === 200 && Boolean(json.ok),
+            clientActive: Boolean(json.clientActive),
+            version: json.version ? String(json.version) : '',
+          });
+        } catch {
+          resolve({ ok: false, clientActive: false, version: '' });
+        }
+      });
+    });
+    req.on('error', () => resolve({ ok: false, clientActive: false, version: '' }));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, clientActive: false, version: '' });
+    });
+  });
+}
+
+async function checkHealth() {
+  const info = await getHealthInfo();
+  return info.ok;
+}
+
+function checkAuthenticatedStatus(token) {
+  return new Promise((resolve) => {
+    const req = http.get(
+      'http://127.0.0.1:' + PORT + '/status?cli=1',
+      { timeout: 2500, headers: { Authorization: 'Bearer ' + token } },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => {
+          resolve({ status: res.statusCode || 0, body });
+        });
+      }
+    );
+    req.on('error', (err) => resolve({ status: 0, body: err.message }));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ status: 0, body: 'timeout' });
+    });
+  });
+}
+
+function printRecentLogs() {
+  if (!fs.existsSync(LOG_PATH)) {
+    console.log('(Nenhum arquivo jarvis-agent.log encontrado ainda.)');
+    return;
+  }
+  const raw = fs.readFileSync(LOG_PATH, 'utf8');
+  const lines = raw.trim().split(/\\r?\\n/).slice(-35);
+  console.log('--- ULTIMAS LINHAS DO LOG (jarvis-agent.log) ---');
+  for (const line of lines) {
+    console.log('  ' + line);
+  }
+  console.log('------------------------------------------------');
+}
+
+function killOldProcessesOnWindows() {
+  if (process.platform !== 'win32') return;
+  try { fs.writeFileSync(STOP_FLAG, String(Date.now())); } catch {}
+  const psScript = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    '$dir = $env:JARVIS_AGENT_DIR.ToLower()',
+    '$selfPid = [int]$env:JARVIS_SELF_PID',
+    '$parentPid = [int]$env:JARVIS_PARENT_PID',
+    '$port = [int]$env:JARVIS_PORT_NUM',
+    '$procs = Get-CimInstance Win32_Process | Where-Object {',
+    "  ($_.ProcessId -ne $selfPid) -and ($_.ProcessId -ne $parentPid) -and",
+    "  ($_.Name -eq 'node.exe' -or $_.Name -eq 'powershell.exe') -and",
+    '  $_.CommandLine -and (',
+    '    $_.CommandLine.ToLower().Contains($dir) -or',
+    "    $_.CommandLine -match 'agent-watchdog\\.mjs|agent\\.mjs|windows-voice-daemon\\.ps1'",
+    '  )',
+    '}',
+    'foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }',
+    'try {',
+    '  $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop',
+    '  foreach ($c in $conns) {',
+    '    if ($c.OwningProcess -gt 0 -and $c.OwningProcess -ne $selfPid -and $c.OwningProcess -ne $parentPid) {',
+    '      Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue',
+    '    }',
+    '  }',
+    '} catch {',
+    '  $lines = netstat -ano | Select-String -SimpleMatch (":" + $port + " ") | Select-String -SimpleMatch "LISTENING"',
+    '  foreach ($l in $lines) {',
+    '    $parts = ($l.ToString().Trim() -split " " | Where-Object { $_ -ne "" })',
+    '    $pidNum = 0',
+    '    if ($parts.Length -gt 0 -and [int]::TryParse($parts[$parts.Length - 1], [ref]$pidNum)) {',
+    '      if ($pidNum -gt 0 -and $pidNum -ne $selfPid -and $pidNum -ne $parentPid) {',
+    '        Stop-Process -Id $pidNum -Force -ErrorAction SilentlyContinue',
+    '      }',
+    '    }',
+    '  }',
+    '}',
+  ].join('\\n');
+
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  try {
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      {
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          JARVIS_AGENT_DIR: __dirname,
+          JARVIS_SELF_PID: String(process.pid),
+          JARVIS_PARENT_PID: String(process.ppid || 0),
+          JARVIS_PORT_NUM: String(PORT),
+        },
+      }
+    );
+  } catch {}
+}
+
+function openUrlInDefaultBrowser(targetUrl) {
+  if (process.platform === 'win32') {
+    const ps = 'Start-Process -FilePath $env:JARVIS_PAIR_URL';
+    const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+      {
+        stdio: 'ignore',
+        env: { ...process.env, JARVIS_PAIR_URL: targetUrl },
+      }
+    );
+    return;
+  }
+  const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const child = spawn(opener, [targetUrl], { detached: true, stdio: 'ignore' });
+  child.unref();
+}
+
+async function main() {
+  console.log('==================================================================');
+  console.log('  JARVIS v5.6 - CONEXAO MULTI-CONTA E DIAGNOSTICO EM TEMPO REAL');
+  console.log('==================================================================');
+  console.log('[1/4] Encerrando processos antigos/travados e liberando porta ' + PORT + '...');
+  killOldProcessesOnWindows();
+  for (let i = 0; i < 12; i++) {
+    if (!(await checkHealth())) break;
+    await sleep(250);
+  }
+  try { fs.rmSync(STOP_FLAG, { force: true }); } catch {}
+
+  console.log('[2/4] Validando token, config, Chrome Bridge e atalho na Area de Trabalho...');
+  execFileSync(process.execPath, [path.join(__dirname, 'setup-jarvis.mjs')], {
+    cwd: __dirname,
+    stdio: 'inherit',
+  });
+
+  const token = fs.readFileSync(path.join(__dirname, '.jarvis-token'), 'utf8').trim();
+  let cockpitUrl = ${JSON.stringify(cleanUrl)};
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, '.jarvis-agent-config.json'), 'utf8'));
+    if (cfg && typeof cfg.cockpitUrl === 'string' && /^https?:\\/\\//i.test(cfg.cockpitUrl)) {
+      const parsed = new URL(cfg.cockpitUrl);
+      cockpitUrl = parsed.hostname.endsWith('.run.app') ? ${JSON.stringify(AI_STUDIO_APP_URL)} : cfg.cockpitUrl;
+    }
+  } catch {}
+
+  try {
+    fs.writeFileSync(path.join(__dirname, '.jarvis-pair-window'), String(Date.now() + 15 * 60 * 1000), 'utf8');
+  } catch {}
+
+  console.log('[3/4] Iniciando Agente Local na porta ' + PORT + ' e aguardando resposta...');
+  try {
+    fs.writeFileSync(
+      LOG_PATH,
+      '[' + new Date().toISOString() + '] === Novo boot via Conectar-Jarvis v5.6 ===\\n',
+      'utf8'
+    );
+  } catch {}
+
+  let earlyExitCode = null;
+  const child = spawn(process.execPath, [path.join(__dirname, 'agent-watchdog.mjs')], {
+    cwd: __dirname,
+    detached: true,
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  child.on('exit', (code) => {
+    earlyExitCode = code;
+  });
+  child.unref();
+
+  let healthy = false;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    if (await checkHealth()) {
+      healthy = true;
+      break;
+    }
+    if (earlyExitCode !== null && attempt > 4) {
+      break;
+    }
+    await sleep(250);
+  }
+
+  if (!healthy) {
+    console.error('');
+    console.error('[ERRO CRITICO] O Agente Local NAO respondeu em http://127.0.0.1:' + PORT + '/health.');
+    if (earlyExitCode !== null) {
+      console.error('O watchdog encerrou imediatamente com codigo: ' + earlyExitCode);
+    }
+    console.error('');
+    printRecentLogs();
+    console.error('');
+    console.error('DICA: Verifique se outro programa bloqueia a porta ' + PORT + ' ou rode iniciar-jarvis-agente.bat para ver a saida ao vivo.');
+    process.exit(1);
+  }
+
+  const statusCheck = await checkAuthenticatedStatus(token);
+  if (statusCheck.status !== 200) {
+    console.error('');
+    console.error('[ERRO CRITICO] Porta ' + PORT + ' respondeu /health, mas /status falhou (HTTP ' + statusCheck.status + ').');
+    console.error('Detalhe: ' + statusCheck.body);
+    printRecentLogs();
+    process.exit(1);
+  }
+
+  const pairUrl = cockpitUrl;
+
+  console.log('[4/4] Agente ONLINE em http://127.0.0.1:' + PORT + ' (pareamento multi-conta pronto)!');
+  console.log('      Painel AI Studio: ' + pairUrl);
+  if (!noOpenBrowser) {
+    let connectedOpenTab = false;
+    if (!forceOpenBrowser) {
+      console.log('      Verificando se voce ja esta com o Jarvis aberto no Chrome (aguardando ate 2,5s)...');
+      for (let w = 0; w < 10; w++) {
+        const info = await getHealthInfo();
+        if (info.clientActive) {
+          connectedOpenTab = true;
+          break;
+        }
+        await sleep(250);
+      }
+    }
+    if (connectedOpenTab) {
+      console.log('      [OK] Painel ja conectado automaticamente na sua aba aberta (perfil Chrome preservado)!');
+    } else {
+      console.log('      Nenhuma aba aberta respondeu ainda. Abrindo Google AI Studio no navegador...');
+      openUrlInDefaultBrowser(pairUrl);
+    }
+  }
+  console.log('==================================================================');
+}
+
+main().catch((err) => {
+  console.error('');
+  console.error('[ERRO INESPERADO NO LAUNCHER]:', err instanceof Error ? err.stack || err.message : String(err));
+  printRecentLogs();
+  process.exit(1);
+});
+`;
+}
+
+function buildConnectJarvisBat(): string {
+  return `@echo off
+title Jarvis v5.6 - Conectar Agente Local
+cd /d "%~dp0"
+
+set "NODE_EXE="
+if exist "%ProgramFiles%\\nodejs\\node.exe" set "NODE_EXE=%ProgramFiles%\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "C:\\Program Files\\nodejs\\node.exe" set "NODE_EXE=C:\\Program Files\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "%ProgramFiles(x86)%\\nodejs\\node.exe" set "NODE_EXE=%ProgramFiles(x86)%\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "%LOCALAPPDATA%\\Programs\\nodejs\\node.exe" set "NODE_EXE=%LOCALAPPDATA%\\Programs\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" for %%I in (node.exe) do set "NODE_EXE=%%~$PATH:I"
+
+if "%NODE_EXE%"=="" goto :no_node
+
+"%NODE_EXE%" "%~dp0connect-jarvis.mjs" %*
+if errorlevel 1 goto :failed
+
+echo.
+echo [OK] Agente ativo em segundo plano na porta 8765 e pareamento pronto!
+echo Esta janela fechara em 4 segundos...
+timeout /t 4 >nul
+exit /b 0
+
+:no_node
+echo ====================================================================
+echo  [ERRO] Node.js nao encontrado neste computador.
+echo  Baixe e instale a versao LTS em: https://nodejs.org
+echo ====================================================================
+pause
+exit /b 1
+
+:failed
+echo.
+echo ====================================================================
+echo  [FALHA] Nao foi possivel conectar o Agente Local do Jarvis.
+echo  Leia o erro acima ou confira o arquivo: %~dp0jarvis-agent.log
+echo ====================================================================
+pause
+exit /b 1
+`;
+}
+
+function buildPairBrowserMjs(cockpitUrl: string): string {
+  const cleanUrl = resolveExternalCockpitUrl(cockpitUrl);
+  return `import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+fs.writeFileSync(path.join(__dirname, '.jarvis-pair-window'), String(Date.now() + 15 * 60 * 1000), 'utf8');
+const pairUrl = ${JSON.stringify(cleanUrl)};
+
+if (process.platform === 'win32') {
+  const ps = 'Start-Process -FilePath $env:JARVIS_PAIR_URL';
+  const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+  execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+    {
+      stdio: 'ignore',
+      env: { ...process.env, JARVIS_PAIR_URL: pairUrl },
+    }
+  );
+} else {
+  const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const child = spawn(opener, [pairUrl], { detached: true, stdio: 'ignore' });
+  child.unref();
+}
+`;
+}
+
+function buildInstallAutostartBat(): string {
+  return `@echo off
+title Jarvis v5.6 - Instalador Oficial e Autostart Windows
+cd /d "%~dp0"
+
+set "NODE_EXE="
+if exist "%ProgramFiles%\\nodejs\\node.exe" set "NODE_EXE=%ProgramFiles%\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "C:\\Program Files\\nodejs\\node.exe" set "NODE_EXE=C:\\Program Files\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "%ProgramFiles(x86)%\\nodejs\\node.exe" set "NODE_EXE=%ProgramFiles(x86)%\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" if exist "%LOCALAPPDATA%\\Programs\\nodejs\\node.exe" set "NODE_EXE=%LOCALAPPDATA%\\Programs\\nodejs\\node.exe"
+if "%NODE_EXE%"=="" for %%I in (node.exe) do set "NODE_EXE=%%~$PATH:I"
+
+if "%NODE_EXE%"=="" goto :no_node
+
+echo [1/4] Configurando token, iniciar-oculto.vbs, Chrome Bridge e atalho "Jarvis Central"...
+"%NODE_EXE%" "%~dp0setup-jarvis.mjs"
+if errorlevel 1 goto :setup_err
+
+echo [2/4] Registrando inicio automatico silencioso no Windows...
+set "AUTOSTART_OK=0"
+set "JARVIS_VBS=%~dp0iniciar-oculto.vbs"
+net session >nul 2>&1
+if errorlevel 1 goto :user_autostart
+
+schtasks /Create /TN "JarvisLocalAgent" /TR "wscript.exe \\"%~dp0iniciar-oculto.vbs\\"" /SC ONLOGON /F >nul 2>&1
+if not errorlevel 1 (
+  echo [OK] Tarefa Agendada "JarvisLocalAgent" registrada como Administrador.
+  set "AUTOSTART_OK=1"
+)
+
+:user_autostart
+reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "JarvisLocalAgent" /t REG_SZ /d "wscript.exe \\"%~dp0iniciar-oculto.vbs\\"" /f >nul 2>&1
+if not errorlevel 1 set "AUTOSTART_OK=1"
+if exist "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\JarvisLocalAgent.vbs" set "AUTOSTART_OK=1"
+
+if "%AUTOSTART_OK%"=="1" echo [OK] Autostart ativo no login do Windows.
+if not "%AUTOSTART_OK%"=="1" echo [AVISO] Autostart nao registrado; use o atalho "Jarvis Central" ou Conectar-Jarvis.bat.
+
+echo [3/4] Subindo agente na porta 8765, validando conexao e pareamento automatico...
+"%NODE_EXE%" "%~dp0connect-jarvis.mjs"
+if errorlevel 1 goto :connect_err
+
+echo [4/4] Tudo pronto!
+echo.
+echo ====================================================================
+echo  JARVIS v5.6 INSTALADO E CONECTADO!
+echo  - Atalho "Jarvis Central" na Area de Trabalho pronto
+echo  - Porta 8765 liberada para qualquer conta Google / perfil no AI Studio
+echo ====================================================================
+pause
+exit /b 0
+
+:no_node
+echo [ERRO] Node.js nao encontrado neste PC. Instale em https://nodejs.org e execute novamente.
+pause
+exit /b 1
+
+:setup_err
+echo [ERRO] Falha ao executar setup-jarvis.mjs. Veja os detalhes acima.
+pause
+exit /b 1
+
+:connect_err
+echo.
+echo [FALHA] O agente encontrou um erro ao subir na porta 8765. Veja os logs acima.
+pause
+exit /b 1
+`;
+}
+
+function buildPairBrowserBat(): string {
   return `@echo off
 cd /d "%~dp0"
-if not exist ".jarvis-token" (
-  echo Token ainda nao gerado. Execute instalar-autostart-windows.bat primeiro.
-  pause
-  exit /b 1
-)
-node -e "${script.replace(/"/g, '\\"')}"
+call "%~dp0Conectar-Jarvis.bat"
 `;
 }
 
 const REMOVE_AUTOSTART_BAT = `@echo off
 title Remover Autostart - Jarvis Agente Local
 cd /d "%~dp0"
-echo [1/2] Removendo tarefa agendada "JarvisLocalAgent"...
-schtasks /Delete /TN "JarvisLocalAgent" /F >nul 2>nul
+echo [1/3] Removendo tarefa agendada e registros de autostart...
+schtasks /Delete /TN "JarvisLocalAgent" /F >nul 2>&1
+reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "JarvisLocalAgent" /f >nul 2>&1
+if exist "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\JarvisLocalAgent.vbs" del /f /q "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\JarvisLocalAgent.vbs" >nul 2>&1
 echo.>"%cd%\\.jarvis-stop"
 
-echo [2/2] Encerrando processos do Agente Local nesta pasta...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$dir = (Get-Location).Path.ToLower(); Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'node.exe' -or $_.Name -eq 'powershell.exe') -and $_.CommandLine -and $_.CommandLine.ToLower().Contains($dir) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+echo [2/3] Encerrando processos do Agente Local e porta 8765...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$dir = (Get-Location).Path.ToLower(); Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'node.exe' -or $_.Name -eq 'powershell.exe') -and $_.CommandLine -and ($_.CommandLine.ToLower().Contains($dir) -or $_.CommandLine -match 'agent-watchdog\\.mjs|agent\\.mjs') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; try { Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction Stop | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue } } catch {}"
 
-echo Autostart e processo em segundo plano encerrados com sucesso.
+echo [3/3] Autostart e processo em segundo plano encerrados com sucesso.
 pause
+exit /b 0
 `;
 
 const CHROME_MANIFEST = `{
   "manifest_version": 3,
-  "name": "Jarvis Chrome Bridge v5.2",
-  "version": "5.2.0",
+  "name": "Jarvis Chrome Bridge v5.6",
+  "version": "5.6.0",
   "description": "Ponte real entre o Jarvis Local Agent e o Chrome: controla abas, YouTube, tela cheia e pula anúncios automaticamente.",
-  "permissions": ["tabs", "activeTab", "scripting", "storage"],
-  "host_permissions": ["*://*.youtube.com/*", "http://127.0.0.1/*"],
+  "permissions": ["tabs", "activeTab", "scripting", "storage", "alarms"],
+  "host_permissions": ["*://*.youtube.com/*", "http://127.0.0.1/*", "http://localhost/*"],
   "background": {
     "service_worker": "background.js"
   },
@@ -2493,8 +3237,14 @@ async function pollBridgeOnce() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  console.log('Jarvis Chrome Bridge v5.2 pronta.');
+  console.log('Jarvis Chrome Bridge v5.6 pronta.');
   chrome.alarms.create('jarvis_bridge_keepalive', { periodInMinutes: 0.5 });
+  void pollBridgeOnce();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  chrome.alarms.create('jarvis_bridge_keepalive', { periodInMinutes: 0.5 });
+  void pollBridgeOnce();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -2503,57 +3253,99 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+void pollBridgeOnce();
 setInterval(() => {
   void pollBridgeOnce();
 }, 2200);
 `;
 
-const README_TXT = `JARVIS v5.2 - AGENTE LOCAL SILENCIOSO + CHROME BRIDGE + VOZ NATIVA + MCP STDIO
-==================================================================================
+const README_TXT = `JARVIS v5.6 - CONEXAO EM 3 CLIQUES + PAREAMENTO MULTI-CONTA NO AI STUDIO
+=============================================================================
 
-NOVIDADES v5.2:
-- Instalador Windows robusto (zero erro de aspas em atalho e tarefa agendada)
-- Ponte real Chrome Bridge em chrome-extension/ ja pre-pareada pelo instalador
-- Controle direto de abas, play/pause, tela cheia e auto-pular anuncios no YouTube
-- Atalho "Jarvis Central" na Area de Trabalho com pareamento + escuta automatica
+COMO CONECTAR EM NO MAXIMO 3 CLIQUES:
+1. Extraia este ZIP para uma pasta fixa (ex: C:\\JarvisAgente).
+2. De duplo clique em: Conectar-Jarvis.bat
+   (Ou execute instalar-autostart-windows.bat se quiser inicio automatico no Windows.)
+3. Pronto! O launcher localiza o node.exe, encerra processos antigos na porta 8765
+   e libera a conexao automatica na sua aba do Google AI Studio sem pedir token na mao.
+   - Se voce ja estiver com o painel aberto no perfil certo do Chrome, ele conecta
+     nessa mesma aba em segundos (evitando abrir outro perfil com Erro 403).
+   - Se trocar de conta do Google ou perfil no futuro, basta estar logado no AI Studio
+     e rodar Conectar-Jarvis.bat uma vez: o pareamento se adapta sozinho.
+   - Se ocorrer qualquer erro, a janela NAO fecha sozinha: mostra o erro e jarvis-agent.log.
 
-MODO RECOMENDADO (1 PASSO - SEM TERMINAL ABERTO):
-1. Instale o Node.js LTS (https://nodejs.org) se ainda nao tiver.
-2. Extraia esta pasta para um local fixo (ex: C:\\JarvisAgente) e de duplo clique em:
-   instalar-autostart-windows.bat
-3. Abra o atalho "Jarvis Central" criado na sua Area de Trabalho — ele ja abre pareado automaticamente!
-4. (Opcional para controle completo de abas e pular anuncios YouTube):
-   Abra chrome://extensions -> ative "Modo do desenvolvedor" -> "Carregar sem compactacao" -> escolha a pasta chrome-extension.
-
-Para pausar ou remover o autostart depois: execute remover-autostart-windows.bat.
-Para rodar manualmente visivel (debug): execute iniciar-jarvis-agente.bat (Windows) ou ./iniciar-jarvis-agente.sh (Mac/Linux).
+OPCIONAL (Controle completo do YouTube / Chrome Bridge):
+Abra chrome://extensions -> ative "Modo do desenvolvedor" -> "Carregar sem compactacao" -> escolha a pasta chrome-extension.
 `;
 
-export async function downloadLocalAgentZip(cockpitUrl?: string): Promise<void> {
-  const cleanCockpitUrl =
-    cockpitUrl && /^https?:\/\//i.test(cockpitUrl) ? cockpitUrl.split('#')[0] : DEFAULT_COCKPIT_URL;
-  let cockpitOrigin = PRE_COCKPIT_ORIGIN;
-  try {
-    cockpitOrigin = new URL(cleanCockpitUrl).origin;
-  } catch {
-    cockpitOrigin = PRE_COCKPIT_ORIGIN;
+function toWindowsCrlf(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
+}
+
+export function buildLocalAgentPackageFiles(
+  cockpitUrl?: string,
+  customAiStudioUrl?: string
+): Record<string, string> {
+  // Extrai primeiro a origem real do runtime atual (ex: https://ais-dev-NEW_ID.run.app)
+  // ANTES de resolver para a URL externa do AI Studio, evitando prender o ZIP na conta antiga.
+  let cockpitOrigin = DEV_COCKPIT_ORIGIN;
+  if (cockpitUrl && /^https?:\/\//i.test(cockpitUrl)) {
+    try {
+      const rawParsed = new URL(cockpitUrl.split('#')[0]);
+      if (
+        rawParsed.hostname.endsWith('.run.app') ||
+        rawParsed.hostname === 'localhost' ||
+        rawParsed.hostname === '127.0.0.1'
+      ) {
+        cockpitOrigin = rawParsed.origin;
+      }
+    } catch {
+      cockpitOrigin = DEV_COCKPIT_ORIGIN;
+    }
   }
 
+  const cleanCockpitUrl = isValidAiStudioAppUrl(customAiStudioUrl)
+    ? customAiStudioUrl.trim().split('#')[0]
+    : resolveExternalCockpitUrl(cockpitUrl);
+
+  const rawFiles: Record<string, string> = {
+    'agent.mjs': buildAgentMjs(cockpitOrigin),
+    'agent-watchdog.mjs': WATCHDOG_MJS,
+    'setup-jarvis.mjs': buildSetupJarvisMjs(cleanCockpitUrl, cockpitOrigin),
+    'connect-jarvis.mjs': buildConnectJarvisMjs(cleanCockpitUrl),
+    'Conectar-Jarvis.bat': buildConnectJarvisBat(),
+    'pair-browser.mjs': buildPairBrowserMjs(cleanCockpitUrl),
+    'windows-voice-daemon.ps1': WINDOWS_VOICE_DAEMON_PS1,
+    'iniciar-oculto.vbs': HIDDEN_VBS,
+    'instalar-autostart-windows.bat': buildInstallAutostartBat(),
+    'remover-autostart-windows.bat': REMOVE_AUTOSTART_BAT,
+    'parear-no-navegador.bat': buildPairBrowserBat(),
+    'iniciar-jarvis-agente.bat': START_BAT,
+    'iniciar-jarvis-agente.sh': START_SH,
+    'LEIA-ME.txt': README_TXT,
+    'chrome-extension/manifest.json': CHROME_MANIFEST,
+    'chrome-extension/bridge-config.js': CHROME_BRIDGE_CONFIG_JS,
+    'chrome-extension/content.js': CHROME_CONTENT_JS,
+    'chrome-extension/background.js': CHROME_BG,
+  };
+
+  for (const [key, val] of Object.entries(rawFiles)) {
+    if (key.endsWith('.bat') || key.endsWith('.vbs') || key.endsWith('.ps1')) {
+      rawFiles[key] = toWindowsCrlf(val);
+    }
+  }
+  return rawFiles;
+}
+
+export async function downloadLocalAgentZip(
+  cockpitUrl?: string,
+  customAiStudioUrl?: string
+): Promise<void> {
+  const files = buildLocalAgentPackageFiles(cockpitUrl, customAiStudioUrl);
   const zip = new JSZip();
-  zip.file('agent.mjs', buildAgentMjs(cockpitOrigin));
-  zip.file('agent-watchdog.mjs', WATCHDOG_MJS);
-  zip.file('windows-voice-daemon.ps1', WINDOWS_VOICE_DAEMON_PS1);
-  zip.file('iniciar-oculto.vbs', HIDDEN_VBS);
-  zip.file('instalar-autostart-windows.bat', buildInstallAutostartBat(cleanCockpitUrl, cockpitOrigin));
-  zip.file('remover-autostart-windows.bat', REMOVE_AUTOSTART_BAT);
-  zip.file('parear-no-navegador.bat', buildPairBrowserBat(cleanCockpitUrl));
-  zip.file('iniciar-jarvis-agente.bat', START_BAT);
-  zip.file('iniciar-jarvis-agente.sh', START_SH);
-  zip.file('LEIA-ME.txt', README_TXT);
-  zip.file('chrome-extension/manifest.json', CHROME_MANIFEST);
-  zip.file('chrome-extension/bridge-config.js', CHROME_BRIDGE_CONFIG_JS);
-  zip.file('chrome-extension/content.js', CHROME_CONTENT_JS);
-  zip.file('chrome-extension/background.js', CHROME_BG);
+  for (const [filePath, content] of Object.entries(files)) {
+    zip.file(filePath, content);
+  }
 
   const blob = await zip.generateAsync({ type: 'blob' });
   const url = URL.createObjectURL(blob);

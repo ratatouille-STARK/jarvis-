@@ -330,7 +330,7 @@ export async function scanGitHubEvolutionSandbox(params?: {
 
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'JarvisEvolutionRadar/5.2',
+    'User-Agent': 'JarvisEvolutionRadar/5.3',
   };
   if (process.env.GITHUB_MODELS_TOKEN) {
     headers.Authorization = `Bearer ${process.env.GITHUB_MODELS_TOKEN}`;

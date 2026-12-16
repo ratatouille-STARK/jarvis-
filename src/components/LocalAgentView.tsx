@@ -20,31 +20,50 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface LocalAgentViewProps {
   agentUrl: string;
   agentToken: string;
+  aiStudioAppUrl: string;
   agentStatus: LocalAgentStatus;
   checkingAgent: boolean;
+  syncingAiStudioUrl?: boolean;
   togglingWake?: boolean;
   scanningDrives?: boolean;
   browserFolderName: string | null;
   browserFolderEntries: BrowserFolderEntry[];
   onChangeUrl: (url: string) => void;
   onChangeToken: (token: string) => void;
+  onChangeAiStudioAppUrl: (url: string) => void;
+  onSyncAiStudioAppUrl?: () => void;
   onTestConnection: () => void;
   onToggleWindowsWake: (enabled: boolean) => void;
   onScanDrives?: () => void;
   onPickBrowserFolder: () => void;
 }
 
+function isAgentAtLeast(current: string | undefined, target: string): boolean {
+  if (!current) return false;
+  const a = current.split('.').map((n) => parseInt(n, 10) || 0);
+  const b = target.split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] || 0) > (b[i] || 0)) return true;
+    if ((a[i] || 0) < (b[i] || 0)) return false;
+  }
+  return true;
+}
+
 export function LocalAgentView({
   agentUrl,
   agentToken,
+  aiStudioAppUrl,
   agentStatus,
   checkingAgent,
+  syncingAiStudioUrl = false,
   togglingWake = false,
   scanningDrives = false,
   browserFolderName,
   browserFolderEntries,
   onChangeUrl,
   onChangeToken,
+  onChangeAiStudioAppUrl,
+  onSyncAiStudioAppUrl,
   onTestConnection,
   onToggleWindowsWake,
   onScanDrives,
@@ -55,11 +74,23 @@ export function LocalAgentView({
   const handleDownload = async () => {
     setDownloading(true);
     try {
-      await downloadLocalAgentZip(window.location.href);
+      await downloadLocalAgentZip(window.location.href, aiStudioAppUrl);
     } finally {
       setDownloading(false);
     }
   };
+
+  const capabilityBadges = [
+    { label: 'Blender 3D', ok: Boolean(agentStatus.blenderInstalled) },
+    { label: 'FFmpeg', ok: Boolean(agentStatus.ffmpegInstalled) },
+    { label: 'Python', ok: Boolean(agentStatus.pythonInstalled) },
+    { label: 'yt-dlp', ok: Boolean(agentStatus.ytDlpInstalled) },
+    { label: 'Git', ok: Boolean(agentStatus.gitInstalled) },
+    { label: 'Chrome/Edge', ok: Boolean(agentStatus.chromeDetected) },
+    { label: 'Chrome Bridge', ok: Boolean(agentStatus.chromeBridgeConnected) },
+    { label: 'MCP stdio', ok: Boolean(agentStatus.mcpStdioSupported) },
+    { label: 'Autostart', ok: Boolean(agentStatus.autostartInstalled) },
+  ];
 
   return (
     <div className="mx-auto max-w-5xl space-y-8 p-6 lg:p-8">
@@ -69,7 +100,7 @@ export function LocalAgentView({
             Agente Local &amp; Proteção de Hardware
           </h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-slate-400">
-            Instale a ponte v5.2 em segundo plano (sem janela preta) para o Jarvis monitorar RAM, CPU, GPU, varrer discos C:/D:/E:/pendrives, controlar Chrome/YouTube (Chrome Bridge), proteger seu PC de 8 GB e capturar tela HD 1:1.
+            Instale a ponte v5.6 multi-conta em até 3 cliques (<code className="font-mono text-slate-200">Conectar-Jarvis.bat</code> + atalho <strong>Jarvis Central</strong>): libera automaticamente qualquer nova conta/domínio do AI Studio, evita abrir perfis errados com Erro 403 e valida a porta 8765 em tempo real.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -81,7 +112,7 @@ export function LocalAgentView({
             className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-4 w-4" />
-            {downloading ? 'Gerando pacote...' : 'Baixar Agente Local (ZIP v5.2)'}
+            {downloading ? 'Gerando pacote...' : 'Baixar Agente Local (ZIP v5.6)'}
           </button>
         </div>
       </div>
@@ -91,14 +122,14 @@ export function LocalAgentView({
           <div className="flex items-center gap-2.5">
             <Terminal className="h-5 w-5 text-amber-400" />
             <h3 className="font-display text-base font-semibold text-slate-100">
-              1. Instalação Silenciosa (Sem Terminal Aberto)
+              1. Conexão em até 3 Cliques + Troca de Conta
             </h3>
           </div>
           <ol className="mt-4 space-y-3 text-sm text-slate-300">
             <li className="flex gap-3">
               <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">01.</span>
               <span className="flex flex-wrap items-center gap-1.5">
-                Clique em <strong>Baixar Agente Local (ZIP v5.2)</strong> e extraia para{' '}
+                Clique em <strong>Baixar Agente Local (ZIP v5.6)</strong> e extraia para{' '}
                 <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
                   C:\JarvisAgente
                 </code>
@@ -108,22 +139,26 @@ export function LocalAgentView({
             <li className="flex gap-3">
               <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">02.</span>
               <span>
-                Com o <strong>Node.js LTS</strong> instalado, dê duplo clique em{' '}
+                Dê duplo clique em{' '}
+                <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-emerald-300">
+                  Conectar-Jarvis.bat
+                </code>{' '}
+                (ou execute{' '}
                 <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-sky-300">
                   instalar-autostart-windows.bat
-                </code>
-                . Ele registra o início oculto no Windows, configura a extensão Chrome Bridge automaticamente e cria o atalho <strong>Jarvis Central</strong> na Área de Trabalho (sem falha de aspas).
+                </code>{' '}
+                para iniciar com o Windows).
               </span>
             </li>
             <li className="flex gap-3">
               <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">03.</span>
               <span>
-                Ao iniciar, você ouvirá a confirmação por voz no PC. Abra o atalho{' '}
-                <strong>Jarvis Central</strong> (ou execute{' '}
-                <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
-                  parear-no-navegador.bat
+                Se esta aba já estiver aberta no perfil certo do Chrome, o painel pareia sozinho em{' '}
+                <strong>até 2,5s</strong> (sem abrir outra janela nem gerar Erro 403). Se trocar de conta Google no futuro, basta estar com o novo AI Studio aberto e rodar{' '}
+                <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-emerald-300">
+                  Conectar-Jarvis.bat
                 </code>
-                ) para conectar automaticamente sem digitar token.
+                .
               </span>
             </li>
           </ol>
@@ -131,10 +166,10 @@ export function LocalAgentView({
           <div className="mt-5 rounded-lg border border-white/[0.06] bg-[#0D121D] p-4">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
               <ShieldCheck className="h-4 w-4 text-emerald-400" />
-              <span>Defesa &amp; Resiliência v5.2</span>
+              <span>Defesa &amp; Resiliência Multi-Conta v5.6</span>
             </div>
             <p className="mt-1.5 font-mono text-[11px] leading-relaxed text-slate-400">
-              Bind 127.0.0.1 + proteção Host DNS Rebinding + allowlist estrita de origens + bloqueio de pastas críticas (.ssh, Windows, token) + watchdog oculto + Chrome Bridge autenticado + escuta local SAPI.
+              Origens dinâmicas *.run.app liberadas p/ token local + detecção de aba ativa (evita 403 em outro perfil) + diagnóstico real /health vs /status + Chrome Bridge MV3.
             </p>
           </div>
         </section>
@@ -157,10 +192,10 @@ export function LocalAgentView({
           </div>
 
           <p className="mt-2 text-xs leading-relaxed text-slate-400">
-            Salvo automaticamente neste navegador/app instalado. Sempre que o painel abrir ou a conexão voltar, o Jarvis reconecta sozinho.
+            Pareamento desacoplado de perfil único: o agente guarda o token em <code className="font-mono text-slate-300">.jarvis-token</code> e entrega automaticamente para sua aba autenticada do AI Studio.
           </p>
 
-          <div className="mt-4 space-y-4">
+          <div className="mt-4 space-y-3.5">
             <div>
               <div className="flex items-center justify-between gap-2">
                 <label className="block text-xs font-medium text-slate-300">
@@ -173,7 +208,7 @@ export function LocalAgentView({
                 value={agentUrl}
                 onChange={(e) => onChangeUrl(e.target.value)}
                 placeholder="http://127.0.0.1:8765"
-                className="mt-1.5 w-full rounded-lg border border-white/[0.08] bg-[#0D121D] px-3.5 py-2.5 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+                className="mt-1.5 w-full rounded-lg border border-white/[0.08] bg-[#0D121D] px-3.5 py-2 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
               />
             </div>
 
@@ -188,8 +223,33 @@ export function LocalAgentView({
                 type="password"
                 value={agentToken}
                 onChange={(e) => onChangeToken(e.target.value)}
-                placeholder="Preenchido automaticamente pelo atalho ou cole do .jarvis-token"
-                className="mt-1.5 w-full rounded-lg border border-white/[0.08] bg-[#0D121D] px-3.5 py-2.5 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+                placeholder="Preenchido automaticamente pelo /pair/claim ou cole do .jarvis-token"
+                className="mt-1.5 w-full rounded-lg border border-white/[0.08] bg-[#0D121D] px-3.5 py-2 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-slate-300">
+                  URL do App no AI Studio (p/ atalho Jarvis Central)
+                </label>
+                {onSyncAiStudioAppUrl && agentStatus.connected && (
+                  <button
+                    type="button"
+                    disabled={syncingAiStudioUrl}
+                    onClick={onSyncAiStudioAppUrl}
+                    className="rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                  >
+                    {syncingAiStudioUrl ? 'Salvando...' : 'Atualizar Atalho'}
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                value={aiStudioAppUrl}
+                onChange={(e) => onChangeAiStudioAppUrl(e.target.value)}
+                placeholder="https://aistudio.google.com/apps/..."
+                className="mt-1.5 w-full rounded-lg border border-white/[0.08] bg-[#0D121D] px-3.5 py-2 font-mono text-[11px] text-slate-200 focus:border-amber-500 focus:outline-none"
               />
             </div>
 
@@ -200,13 +260,13 @@ export function LocalAgentView({
               className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2.5 text-xs font-semibold text-sky-300 transition-colors hover:bg-sky-500/25 disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${checkingAgent ? 'animate-spin' : ''}`} />
-              {checkingAgent ? 'Verificando conexão...' : 'Reconectar e Atualizar Diagnóstico'}
+              {checkingAgent ? 'Verificando porta 8765...' : 'Reconectar e Atualizar Diagnóstico'}
             </button>
 
             {agentStatus.error && !agentStatus.connected && (
-              <p className="text-xs leading-relaxed text-amber-300">
+              <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3.5 py-2.5 text-xs leading-relaxed text-amber-200">
                 {agentStatus.error}
-              </p>
+              </div>
             )}
           </div>
         </section>
@@ -215,11 +275,19 @@ export function LocalAgentView({
       {agentStatus.connected && (
         <section className="rounded-xl border border-emerald-500/30 bg-[#131A29] p-6">
           <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-            <div className="flex items-center gap-2.5 text-emerald-400">
-              <CheckCircle2 className="h-5 w-5" />
-              <h3 className="font-display text-base font-semibold text-slate-100">
-                Computador conectado em tempo real
-              </h3>
+            <div>
+              <div className="flex items-center gap-2.5 text-emerald-400">
+                <CheckCircle2 className="h-5 w-5" />
+                <h3 className="font-display text-base font-semibold text-slate-100">
+                  Computador conectado em tempo real
+                </h3>
+              </div>
+              <p className="mt-1 font-mono text-[11px] text-slate-400">
+                Operador: {agentStatus.username || 'local'} · Sistema: {agentStatus.platform || 'Windows'}
+                {agentStatus.lastCheckedAt
+                  ? ` · Verificado às ${new Date(agentStatus.lastCheckedAt).toLocaleTimeString('pt-BR')}`
+                  : ''}
+              </p>
             </div>
 
             <button
@@ -252,7 +320,7 @@ export function LocalAgentView({
               <p className="mt-1 font-mono text-sm font-medium text-slate-100 truncate">
                 {agentStatus.hostname} · {agentStatus.autostartInstalled ? 'Autostart OK' : 'Manual'}
               </p>
-              <p className="mt-0.5 text-[11px] text-slate-500 truncate">
+              <p className="mt-0.5 text-[11px] text-slate-500 truncate" title={agentStatus.gpuName}>
                 {agentStatus.gpuName || 'GPU padrão'}
               </p>
             </div>
@@ -269,8 +337,11 @@ export function LocalAgentView({
               >
                 {agentStatus.ramFreeGb} GB / {agentStatus.ramTotalGb} GB
               </p>
-              <p className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
-                CPU {agentStatus.cpuCores || '?'} núcleos · Carga {agentStatus.cpuLoadPct ?? 0}%
+              <p
+                className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums truncate"
+                title={agentStatus.cpuModel}
+              >
+                {agentStatus.cpuCores || '?'} núcleos · Carga {agentStatus.cpuLoadPct ?? 0}% · {agentStatus.cpuModel || 'CPU'}
               </p>
             </div>
             <div className="rounded-lg border border-white/[0.06] bg-[#0D121D] p-3.5">
@@ -281,17 +352,45 @@ export function LocalAgentView({
                   : 'Disponível'}
               </p>
               <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                Agente v{agentStatus.version || '5.2.0'}
+                Agente v{agentStatus.version || '5.6.0'} · {isAgentAtLeast(agentStatus.version, '5.6.0') ? 'Atualizado' : 'Atualizar para v5.6'}
               </p>
             </div>
             <div className="rounded-lg border border-white/[0.06] bg-[#0D121D] p-3.5">
-              <span className="text-xs text-slate-400">Ferramentas Detectadas</span>
+              <span className="text-xs text-slate-400">Motores Principais</span>
               <p className="mt-1 font-mono text-xs font-medium text-slate-100 leading-relaxed">
                 {agentStatus.blenderInstalled ? 'Blender OK' : 'Blender n/d'} ·{' '}
                 {agentStatus.ffmpegInstalled ? 'FFmpeg OK' : 'FFmpeg n/d'} ·{' '}
-                {agentStatus.pythonInstalled ? 'Python OK' : 'Py n/d'} ·{' '}
-                {agentStatus.gitInstalled ? 'Git OK' : 'Git n/d'}
+                {agentStatus.ytDlpInstalled ? 'yt-dlp OK' : 'yt-dlp n/d'}
               </p>
+              <p className="mt-0.5 font-mono text-[11px] text-slate-500 truncate">
+                {agentStatus.pythonInstalled ? 'Python OK' : 'Py n/d'} · {agentStatus.gitInstalled ? 'Git OK' : 'Git n/d'}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0D121D] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-200">
+                Matriz de Capacidades &amp; Conectividade ao Vivo
+              </span>
+              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                {capabilityBadges.filter((c) => c.ok).length}/{capabilityBadges.length} ativos
+              </span>
+            </div>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              {capabilityBadges.map((cap) => (
+                <span
+                  key={cap.label}
+                  className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium ${
+                    cap.ok
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                      : 'border-white/[0.06] bg-[#131A29] text-slate-500'
+                  }`}
+                >
+                  {cap.ok ? '● ' : '○ '}
+                  {cap.label}
+                </span>
+              ))}
             </div>
           </div>
 
@@ -312,10 +411,20 @@ export function LocalAgentView({
 
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
             <div className="rounded-lg border border-white/[0.06] bg-[#0D121D] px-4 py-3 text-xs text-slate-300">
-              <span className="font-semibold text-cyan-300">Escuta Nativa ("Jarvis"): </span>
-              <span className="text-slate-300">
-                {agentStatus.wakeListenerStatus || 'Status indisponível'}
-              </span>
+              <div>
+                <span className="font-semibold text-cyan-300">Escuta Nativa (&ldquo;Jarvis&rdquo;): </span>
+                <span className="text-slate-300">
+                  {agentStatus.wakeListenerStatus || 'Status indisponível'}
+                </span>
+              </div>
+              {agentStatus.lastWakePhrase && (
+                <p className="mt-1 font-mono text-[11px] text-slate-400">
+                  Último gatilho: &ldquo;{agentStatus.lastWakePhrase}&rdquo;
+                  {agentStatus.lastWakeAt
+                    ? ` às ${new Date(agentStatus.lastWakeAt).toLocaleTimeString('pt-BR')}`
+                    : ''}
+                </p>
+              )}
             </div>
             {agentStatus.missionWhitelist && agentStatus.missionWhitelist.length > 0 && (
               <div className="flex items-start justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#0D121D] px-4 py-3 text-xs text-slate-300">
@@ -330,12 +439,12 @@ export function LocalAgentView({
             )}
           </div>
 
-          {/* Chrome Bridge v5.2 Status Card */}
+          {/* Chrome Bridge v5.3 Status Card */}
           <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0D121D] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
                 <Globe className="h-4 w-4 text-cyan-400" />
-                <span>Chrome Bridge v5.2 (YouTube Play/Skip Ad, Abas e Tela Cheia)</span>
+                <span>Chrome Bridge v5.3 (YouTube Play/Skip Ad, Abas e Tela Cheia)</span>
               </div>
               <span
                 className={`text-xs font-medium ${
@@ -344,12 +453,14 @@ export function LocalAgentView({
               >
                 {agentStatus.chromeBridgeConnected
                   ? 'Extensão Chrome pareada ao vivo'
-                  : 'Extensão opcional (modo teclado ativo)'}
+                  : agentStatus.chromeDetected
+                    ? 'Chrome detectado — extensão opcional (modo teclado ativo)'
+                    : 'Extensão opcional (modo teclado ativo)'}
               </span>
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
               A extensão em <code className="font-mono text-slate-200">chrome-extension\</code> já vem pré-pareada pelo{' '}
-              <code className="font-mono text-sky-300">.bat</code>. Para controle direto do player do YouTube (pular anúncios automático e manipulação de abas), carregue a pasta em{' '}
+              <code className="font-mono text-sky-300">setup-jarvis.mjs</code>. Para controle direto do player do YouTube (pular anúncios automático e manipulação de abas), carregue a pasta em{' '}
               <code className="font-mono text-slate-200">chrome://extensions</code> (Modo Desenvolvedor).
             </p>
             <div className="mt-2 flex flex-wrap gap-2">
@@ -394,8 +505,24 @@ export function LocalAgentView({
                       </div>
                     </div>
                     <p className="mt-1 font-mono text-[11px] text-slate-400 tabular-nums">
-                      {vol.freeGb} GB livres / {vol.totalGb} GB
+                      {vol.freeGb} GB livres / {vol.totalGb} GB{vol.fileSystem ? ` · ${vol.fileSystem}` : ''}
                     </p>
+                    {vol.categoryCounts && (
+                      <div className="mt-2 flex flex-wrap gap-1 font-mono text-[10px] text-slate-300 tabular-nums">
+                        <span className="rounded bg-[#0D121D] px-1.5 py-0.5">
+                          docs {vol.categoryCounts.documentos}
+                        </span>
+                        <span className="rounded bg-[#0D121D] px-1.5 py-0.5">
+                          mídia {vol.categoryCounts.midia}
+                        </span>
+                        <span className="rounded bg-[#0D121D] px-1.5 py-0.5">
+                          instal. {vol.categoryCounts.instaladores}
+                        </span>
+                        <span className="rounded bg-[#0D121D] px-1.5 py-0.5">
+                          proj. {vol.categoryCounts.projetos}
+                        </span>
+                      </div>
+                    )}
                     {vol.topEntries.length > 0 && (
                       <p className="mt-1.5 truncate text-[11px] text-slate-500">
                         {vol.topEntries.slice(0, 5).map((e) => e.name).join(', ')}
@@ -406,9 +533,9 @@ export function LocalAgentView({
               </div>
             ) : (
               <p className="mt-2 text-xs text-slate-500">
-                {agentStatus.version && agentStatus.version >= '5.2.0'
+                {isAgentAtLeast(agentStatus.version, '5.6.0')
                   ? 'Clique em "Escanear Discos Agora" para mapear todas as unidades conectadas.'
-                  : 'Baixe o ZIP v5.2 e dê duplo clique em instalar-autostart-windows.bat para ativar leitura automática de todos os discos, Chrome Bridge e correção do atalho.'}
+                  : 'Baixe o ZIP v5.6 e execute Conectar-Jarvis.bat para ativar o pareamento multi-conta no AI Studio e o diagnóstico real.'}
               </p>
             )}
           </div>

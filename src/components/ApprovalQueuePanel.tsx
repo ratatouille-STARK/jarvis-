@@ -168,7 +168,7 @@ export function ApprovalQueuePanel({
           </p>
         </div>
         <span className="text-xs font-medium text-slate-400 tabular-nums">
-          {agentConnected ? 'Agente v5.2 ativo' : browserFolderName ? 'Pasta local' : 'Modo painel'}
+          {agentConnected ? 'Agente v5.3 ativo' : browserFolderName ? 'Pasta local' : 'Modo painel'}
         </span>
       </div>
 
@@ -462,7 +462,7 @@ export function ApprovalQueuePanel({
 
                       {!agentConnected && (
                         <div className="rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                          Conecte o Agente Local v5.2 para executar a missão sandbox.{' '}
+                          Conecte o Agente Local v5.3 para executar a missão sandbox.{' '}
                           <button
                             type="button"
                             onClick={onOpenAgentSetup}
@@ -540,7 +540,7 @@ export function ApprovalQueuePanel({
               <span className="text-sm font-medium">Nenhuma ação aguardando aprovação</span>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-slate-400">
-              Ações seguras de leitura, discos e YouTube rodam direto em segundo plano. Apenas ações sensíveis (alterar/apagar arquivos, instalar programas, otimizar sistema ou Blender) passam por aqui — clique ou diga &ldquo;Sim&rdquo;.
+              Antes de agir no seu computador ou navegador, o Jarvis explica o que vai fazer e por que vai fazer, enviando a proposta para cá. Autorize clicando ou dizendo &ldquo;Sim&rdquo; / &ldquo;Pode fazer&rdquo;.
             </p>
           </div>
         ) : (
@@ -668,7 +668,7 @@ export function ApprovalQueuePanel({
 
                 {needsAgentSetup && (
                   <div className="mt-3 rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                    Para rodar direto no seu PC, conecte o Agente Local v5.2.{' '}
+                    Para rodar direto no seu PC, conecte o Agente Local v5.3.{' '}
                     <button
                       type="button"
                       onClick={onOpenAgentSetup}
@@ -758,7 +758,7 @@ export function ApprovalQueuePanel({
               <span>Controle total do computador</span>
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-              O Agente Local v5.2 conecta todos os discos e pendrives (C:, D:, E:, USBs), pastas sandbox, Chrome Bridge, Blender headless com inspeção visual, Ghost Pilot DPI 1:1 e plugins MCP locais.
+              O Agente Local v5.3 conecta todos os discos e pendrives (C:, D:, E:, USBs), pastas sandbox, Chrome Bridge, Blender headless com inspeção visual, Ghost Pilot DPI 1:1 e plugins MCP locais.
             </p>
             <button
               type="button"

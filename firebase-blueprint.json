@@ -377,7 +377,7 @@
         },
         "category": {
           "type": "string",
-          "enum": ["files", "browser", "optimize", "blender", "download", "system", "git", "vision_input", "mcp", "mission", "studio", "reverse_eng", "evolution"]
+          "enum": ["files", "browser", "chrome_control", "optimize", "blender", "download", "system", "git", "vision_input", "mcp", "mission", "studio", "reverse_eng", "evolution"]
         },
         "riskLevel": {
           "type": "string",

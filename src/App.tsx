@@ -33,7 +33,11 @@ import { ModulesView } from './components/ModulesView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { PermissionsAuditView } from './components/PermissionsAuditView';
 import { StudioPreviewModal } from './components/StudioPreviewModal';
-import { downloadLocalAgentZip } from './lib/agentPackage';
+import {
+  detectInitialAiStudioAppUrl,
+  downloadLocalAgentZip,
+  isValidAiStudioAppUrl,
+} from './lib/agentPackage';
 import {
   appendAuditLog,
   createReminder,
@@ -74,17 +78,20 @@ import {
 import {
   captureScreenPeekClient,
   checkLocalAgentStatus,
+  claimLocalAgentPair,
   discoverLocalMcpToolsClient,
   discoverRemoteMcpToolsClient,
   executeFileActionInBrowserFolder,
   executeRemoteMcpToolClient,
   executeViaLocalAgent,
   openBlenderGui,
+  probeLocalAgentHealth,
   readDirectoryEntries,
   runLocalMissionBlender,
   runLocalMissionCheck,
   scanLocalDrives,
   setLocalAgentWakeControl,
+  syncLocalAgentCockpitUrl,
 } from './lib/localBridge';
 import {
   isBrowserSpeechWakeSupported,
@@ -135,6 +142,7 @@ type ActiveTab = 'command' | 'chat' | 'cerebro' | 'modules' | 'agent' | 'permiss
 const STORAGE_KEYS = {
   agentUrl: 'jarvis_agent_url',
   agentToken: 'jarvis_agent_token',
+  aiStudioUrl: 'jarvis_ai_studio_app_url',
   voicePolicy: 'jarvis_voice_policy',
   recentMessages: 'jarvis_recent_messages',
   chatThreads: 'jarvis_chat_threads',
@@ -146,7 +154,7 @@ const STORAGE_KEYS = {
 const DEFAULT_PERMISSION_POLICY: PermissionPolicy = {
   confirmFileCreateOrEdit: true,
   confirmFileDelete: true,
-  confirmBrowserNavigation: false,
+  confirmBrowserNavigation: true,
   confirmSystemOptimization: true,
   confirmBlenderExecution: true,
   confirmDownloadsAndInstalls: true,
@@ -156,24 +164,18 @@ const DEFAULT_PERMISSION_POLICY: PermissionPolicy = {
 };
 
 function computeShouldAutoExecute(action: ProposedAction, pol: PermissionPolicy): boolean {
-  if (action.toolName === 'scan_pc_drives') return true;
-  if (action.toolName === 'propose_system_settings') {
-    const op = String(action.args?.operation || '');
-    if (op === 'system_info') return true;
+  if (action.toolName === 'scan_pc_drives' || action.toolName === 'propose_system_settings') {
+    return !pol.confirmSystemOptimization;
   }
-  if (action.category === 'chrome_control') {
-    return !pol.confirmBrowserNavigation;
-  }
-  if (action.category === 'browser') {
+  if (action.category === 'chrome_control' || action.category === 'browser') {
     return !pol.confirmBrowserNavigation;
   }
   if (action.category === 'files') {
     const op = String(action.args?.operation || '').toLowerCase();
-    if (op === 'list' || op === 'read') return true;
     if (op === 'delete') return !pol.confirmFileDelete;
     return !pol.confirmFileCreateOrEdit;
   }
-  if (action.category === 'optimize') {
+  if (action.category === 'optimize' || action.category === 'system') {
     return !pol.confirmSystemOptimization;
   }
   if (action.category === 'blender') {
@@ -183,19 +185,15 @@ function computeShouldAutoExecute(action: ProposedAction, pol: PermissionPolicy)
     return !pol.confirmDownloadsAndInstalls;
   }
   if (action.category === 'git') {
-    const op = String(action.args?.operation || '').toLowerCase();
-    if (op !== 'commit') return true;
     return !pol.confirmGitOperations;
   }
   if (action.category === 'vision_input') {
-    const va = String(action.args?.action || '').toLowerCase();
-    if (va === 'capture_screen') return true;
     return !pol.confirmVisionInput;
   }
   if (action.category === 'mcp') {
     return !pol.confirmMcpTools;
   }
-  return Boolean(action.autoExecute);
+  return false;
 }
 
 const INITIAL_MESSAGE: ChatMessage = {
@@ -451,7 +449,9 @@ export default function App() {
       return '';
     }
   });
+  const [aiStudioAppUrl, setAiStudioAppUrl] = useState<string>(() => detectInitialAiStudioAppUrl());
   const [checkingAgent, setCheckingAgent] = useState(false);
+  const [syncingAiStudioUrl, setSyncingAiStudioUrl] = useState(false);
   const [togglingWake, setTogglingWake] = useState(false);
   const [agentStatus, setAgentStatus] = useState<LocalAgentStatus>({
     connected: false,
@@ -704,10 +704,13 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_KEYS.agentUrl, agentUrl);
       localStorage.setItem(STORAGE_KEYS.agentToken, agentToken);
+      if (isValidAiStudioAppUrl(aiStudioAppUrl)) {
+        localStorage.setItem(STORAGE_KEYS.aiStudioUrl, aiStudioAppUrl.trim().split('#')[0]);
+      }
     } catch {
       // Ignora
     }
-  }, [agentUrl, agentToken]);
+  }, [agentUrl, agentToken, aiStudioAppUrl]);
 
   useEffect(() => {
     try {
@@ -795,6 +798,9 @@ export default function App() {
       }
       if (wakeFlag === '1') {
         pendingHashWakeRef.current = true;
+      }
+      if (pairTok && pairTok.trim().length >= 16) {
+        setUiNotice('Token recebido do launcher — validando conexão real em 127.0.0.1:8765...');
       }
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     };
@@ -987,8 +993,18 @@ export default function App() {
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Não foi possível concluir o login Google.';
-      setUiNotice(msg);
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (code === 'auth/unauthorized-domain' || rawMsg.includes('unauthorized-domain')) {
+        setUiNotice(
+          `Aviso da nuvem (Firebase): o domínio "${window.location.hostname}" não está na lista de domínios autorizados do Firebase Auth. O Agente Local do PC (127.0.0.1:8765) e os comandos continuam funcionando normalmente sem login.`
+        );
+      } else if (code === 'auth/popup-closed-by-user') {
+        setUiNotice('Login Google cancelado — o Agente Local do PC segue funcionando normalmente.');
+      } else {
+        setUiNotice(rawMsg || 'Não foi possível concluir o login Google (o Agente Local continua operacional).');
+      }
     }
   };
 
@@ -1880,14 +1896,63 @@ export default function App() {
 
   const handleTestAgentConnection = useCallback(
     async (silent = false) => {
-      if (!agentToken.trim()) return;
+      let activeToken = agentToken.trim();
+      let pairedJustNow = false;
+      const preferredCockpit = isValidAiStudioAppUrl(aiStudioAppUrl)
+        ? aiStudioAppUrl.trim().split('#')[0]
+        : undefined;
+
+      if (!activeToken) {
+        const claimed = await claimLocalAgentPair(agentUrl, preferredCockpit);
+        if (claimed.ok && claimed.token) {
+          activeToken = claimed.token;
+          pairedJustNow = true;
+          setAgentToken(activeToken);
+          try {
+            localStorage.setItem(STORAGE_KEYS.agentToken, activeToken);
+          } catch {}
+        } else {
+          if (!silent) {
+            const health = await probeLocalAgentHealth(agentUrl);
+            const diagError = health.ok
+              ? `Agente ativo em 127.0.0.1:8765 (v${health.version || '?'}), mas a janela de pareamento automático expirou (${claimed.error || 'sem token'}). Execute Conectar-Jarvis.bat ou cole o .jarvis-token.`
+              : 'Agente não detectado em 127.0.0.1:8765. Execute Conectar-Jarvis.bat no PC ou libere "Acesso à rede local" neste site no ícone à esquerda da URL do Chrome.';
+            setAgentStatus({
+              connected: false,
+              url: agentUrl,
+              error: diagError,
+              lastCheckedAt: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+      }
       if (!silent) {
         setCheckingAgent(true);
         setUiNotice(null);
       }
       try {
-        const status = await checkLocalAgentStatus(agentUrl, agentToken, !silent);
+        let status = await checkLocalAgentStatus(agentUrl, activeToken, !silent);
+        if (
+          !status.connected &&
+          status.error &&
+          (status.error.toLowerCase().includes('token') || status.error.toLowerCase().includes('cors'))
+        ) {
+          const reclaimed = await claimLocalAgentPair(agentUrl, preferredCockpit);
+          if (reclaimed.ok && reclaimed.token && reclaimed.token !== activeToken) {
+            activeToken = reclaimed.token;
+            pairedJustNow = true;
+            setAgentToken(activeToken);
+            try {
+              localStorage.setItem(STORAGE_KEYS.agentToken, activeToken);
+            } catch {}
+            status = await checkLocalAgentStatus(agentUrl, activeToken, !silent);
+          }
+        }
         setAgentStatus(status);
+        if (status.connected && pairedJustNow) {
+          setUiNotice('Agente Local conectado e pareado automaticamente na porta 8765!');
+        }
         if (
           status.connected &&
           status.lastWakeEventId &&
@@ -1912,20 +1977,11 @@ export default function App() {
         if (!silent) setCheckingAgent(false);
       }
     },
-    [agentToken, agentUrl, startLiveVoice, stopLiveVoice]
+    [agentToken, agentUrl, aiStudioAppUrl, startLiveVoice, stopLiveVoice]
   );
 
-  // Auto-conexao, reconexao adaptativa e escuta de eventos nativos do Windows em background
+  // Auto-conexao, auto-pareamento via /pair/claim, reconexao adaptativa e escuta Windows
   useEffect(() => {
-    if (!agentToken.trim()) {
-      setAgentStatus({
-        connected: false,
-        url: agentUrl,
-        error: 'Informe o Token de Pareamento ou abra o atalho "Jarvis Central" gerado no seu PC.',
-      });
-      return;
-    }
-
     void handleTestAgentConnection(true);
 
     const onFocusOrOnline = () => {
@@ -1934,7 +1990,7 @@ export default function App() {
     window.addEventListener('focus', onFocusOrOnline);
     window.addEventListener('online', onFocusOrOnline);
 
-    const intervalMs = agentStatus.connected ? 3500 : 10000;
+    const intervalMs = agentStatus.connected ? 3500 : 2500;
     const timer = setInterval(() => {
       void handleTestAgentConnection(true);
     }, intervalMs);
@@ -1952,13 +2008,33 @@ export default function App() {
     try {
       await setLocalAgentWakeControl(agentUrl, agentToken, {
         enabled,
-        cockpitUrl: window.location.href.split('#')[0],
+        cockpitUrl: isValidAiStudioAppUrl(aiStudioAppUrl) ? aiStudioAppUrl.trim().split('#')[0] : undefined,
       });
       await handleTestAgentConnection(true);
     } catch (err) {
       setUiNotice(err instanceof Error ? err.message : 'Falha ao alternar microfone nativo Windows.');
     } finally {
       setTogglingWake(false);
+    }
+  };
+
+  const handleSyncAiStudioAppUrl = async () => {
+    if (!isValidAiStudioAppUrl(aiStudioAppUrl)) {
+      setUiNotice('Informe uma URL válida do app no Google AI Studio (https://aistudio.google.com/apps/...).');
+      return;
+    }
+    const clean = aiStudioAppUrl.trim().split('#')[0];
+    setAiStudioAppUrl(clean);
+    setSyncingAiStudioUrl(true);
+    try {
+      const res = await syncLocalAgentCockpitUrl(agentUrl, agentToken, clean);
+      if (res.ok) {
+        setUiNotice('URL do AI Studio salva no agente local! O atalho Jarvis Central abrirá este app.');
+      } else {
+        setUiNotice(res.error || 'Não foi possível salvar a URL no agente local.');
+      }
+    } finally {
+      setSyncingAiStudioUrl(false);
     }
   };
 
@@ -2167,10 +2243,10 @@ export default function App() {
       setHuntThrottleLevel('normal');
     }
 
-    if (isVersionBelow(agentStatus.version, '5.2.0') && !outdatedAgentWarnedRef.current) {
+    if (isVersionBelow(agentStatus.version, '5.3.0') && !outdatedAgentWarnedRef.current) {
       outdatedAgentWarnedRef.current = true;
       setUiNotice(
-        `Seu Agente PC está na v${agentStatus.version || 'antiga'}. Baixe o ZIP v5.2 em "Agente PC" para ativar Chrome Bridge, atalho sem erro de aspas e controle completo.`
+        `Seu Agente PC está na v${agentStatus.version || 'antiga'}. Baixe o ZIP v5.3 em "Agente PC" para corrigir o instalador sem erro no PowerShell, remover o bloqueio de 60s e atualizar a extensão Chrome.`
       );
     }
 
@@ -2228,7 +2304,7 @@ export default function App() {
     if (
       !pendingModelSwitch &&
       !pendingAlternativeRoute &&
-      /^(sim|pode fazer|pode abrir|autorizado|autorizo|confirmo|executa|manda ver|integra|pode integrar|aprova)\b/i.test(
+      /^(sim|pode fazer|pode abrir|pode executar|pode seguir|pode prosseguir|autorizado|autorizo|t[aá] autorizado|confirmo|executa|manda ver|manda bala|pode ir|integra|pode integrar|aprova)\b/i.test(
         textToSend
       ) &&
       (reminders.some((r) => r.status === 'pending_permission') ||
@@ -2524,7 +2600,7 @@ export default function App() {
           output = await executeRemoteMcpToolClient(endpointOrCommand, mcpToolName, mcpArguments);
         } else {
           if (!agentStatus.connected) {
-            throw new Error('Conecte o Agente Local v5.2 para executar plugins MCP locais (stdio).');
+            throw new Error('Conecte o Agente Local v5.3 para executar plugins MCP locais (stdio).');
           }
           const enrichedAction: ProposedAction = {
             ...action,
@@ -2566,11 +2642,11 @@ export default function App() {
         const url = String(action.args.resolvedUrl || action.args.url || action.previewCode || '');
         output = url
           ? `Link liberado para o navegador: ${url}`
-          : 'Conecte o Agente Local v5.2 para acionar play/pausa/tela cheia direto no Chrome.';
+          : 'Conecte o Agente Local v5.3 para acionar play/pausa/tela cheia direto no Chrome.';
         if (activeTab !== 'chat') setLeftDrawerOpen(true);
       } else {
         throw new Error(
-          'Para executar esta ação no seu PC, conecte o Agente Local v5.2 na aba "Agente PC".'
+          'Para executar esta ação no seu PC, conecte o Agente Local v5.3 na aba "Agente PC".'
         );
       }
 
@@ -2742,7 +2818,7 @@ export default function App() {
   ) => {
     if (!agentStatus.connected) {
       setUiNotice(
-        'Conecte o Agente Local v4.0 na aba "Agente PC" para rodar missões autônomas na sandbox.'
+        'Conecte o Agente Local v5.3 na aba "Agente PC" para rodar missões autônomas na sandbox.'
       );
       return;
     }
@@ -3397,7 +3473,7 @@ export default function App() {
 
   const handleCaptureHdNow = async (cropCenter = false) => {
     if (!agentStatus.connected) {
-      setUiNotice('Conecte o Agente Local v5.2 para capturar a tela em HD.');
+      setUiNotice('Conecte o Agente Local v5.3 para capturar a tela em HD.');
       return;
     }
     setUiNotice(null);
@@ -3430,6 +3506,294 @@ export default function App() {
     setRightDrawerOpen(true);
     await handleApproveAction(action);
   };
+
+  const handleExportBackup = useCallback(() => {
+    const payload = {
+      schemaVersion: '5.3.0',
+      exportedAt: new Date().toISOString(),
+      settings: {
+        personalityMode,
+        voiceName,
+        vadSensitivity,
+        cognitiveMode,
+        visualTheme,
+        defaultMissionCycles,
+        openRoutingPriority,
+        preferredOpenFamily,
+        crossReviewEnabled,
+        autoEvolutionEnabled,
+        dailyBriefingEnabled,
+      },
+      permissionPolicy: policy,
+      memories,
+      episodes,
+      skills,
+      mcpServers,
+      chatThreads,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `jarvis-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setUiNotice('Backup JSON do Cérebro exportado com sucesso.');
+  }, [
+    autoEvolutionEnabled,
+    chatThreads,
+    cognitiveMode,
+    crossReviewEnabled,
+    dailyBriefingEnabled,
+    defaultMissionCycles,
+    episodes,
+    mcpServers,
+    memories,
+    openRoutingPriority,
+    personalityMode,
+    policy,
+    preferredOpenFamily,
+    skills,
+    vadSensitivity,
+    visualTheme,
+    voiceName,
+  ]);
+
+  const handleImportBackup = useCallback(
+    async (rawJson: unknown): Promise<{ ok: boolean; message: string }> => {
+      if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+        return { ok: false, message: 'Estrutura de backup JSON inválida.' };
+      }
+      const data = rawJson as {
+        settings?: Partial<{
+          personalityMode: PersonalityMode;
+          voiceName: string;
+          vadSensitivity: VadSensitivity;
+          cognitiveMode: CognitiveMode;
+          visualTheme: VisualTheme;
+          defaultMissionCycles: number;
+          openRoutingPriority: OpenRoutingPriority;
+          preferredOpenFamily: PreferredOpenFamily;
+          crossReviewEnabled: boolean;
+          autoEvolutionEnabled: boolean;
+          dailyBriefingEnabled: boolean;
+        }>;
+        permissionPolicy?: Partial<PermissionPolicy>;
+        memories?: CerebroMemory[];
+        episodes?: ConversationEpisode[];
+        skills?: ValidatedSkill[];
+        mcpServers?: McpServerConfig[];
+        chatThreads?: ChatThread[];
+      };
+
+      const uid = user && user.emailVerified ? user.uid : null;
+      let restoredMems = 0;
+      let restoredEps = 0;
+      let restoredSkills = 0;
+      let restoredMcps = 0;
+
+      if (data.settings && typeof data.settings === 'object') {
+        const s = data.settings;
+        if (s.personalityMode) setPersonalityMode(s.personalityMode);
+        if (s.voiceName) setVoiceName(s.voiceName);
+        if (s.vadSensitivity) setVadSensitivity(s.vadSensitivity);
+        if (s.cognitiveMode) setCognitiveMode(s.cognitiveMode);
+        if (s.visualTheme) setVisualTheme(s.visualTheme);
+        if (typeof s.defaultMissionCycles === 'number') setDefaultMissionCycles(s.defaultMissionCycles);
+        if (s.openRoutingPriority) setOpenRoutingPriority(s.openRoutingPriority);
+        if (s.preferredOpenFamily) setPreferredOpenFamily(s.preferredOpenFamily);
+        if (typeof s.crossReviewEnabled === 'boolean') setCrossReviewEnabled(s.crossReviewEnabled);
+        if (typeof s.autoEvolutionEnabled === 'boolean') setAutoEvolutionEnabled(s.autoEvolutionEnabled);
+        if (typeof s.dailyBriefingEnabled === 'boolean') setDailyBriefingEnabled(s.dailyBriefingEnabled);
+        if (uid) {
+          void updateUserProfileSettings(uid, s).catch(() => {});
+        }
+      }
+
+      if (data.permissionPolicy && typeof data.permissionPolicy === 'object') {
+        const mergedPolicy: PermissionPolicy = { ...DEFAULT_PERMISSION_POLICY, ...data.permissionPolicy };
+        setPolicy(mergedPolicy);
+        try {
+          localStorage.setItem(STORAGE_KEYS.permissionPolicy, JSON.stringify(mergedPolicy));
+        } catch {
+          // Ignora
+        }
+      }
+
+      if (Array.isArray(data.chatThreads) && data.chatThreads.length > 0) {
+        const validThreads = data.chatThreads.filter(
+          (t) => t && typeof t.id === 'string' && Array.isArray(t.messages)
+        );
+        if (validThreads.length > 0) {
+          setChatThreads((prev) => {
+            const seen = new Set(prev.map((t) => t.id));
+            const merged = [...prev, ...validThreads.filter((t) => !seen.has(t.id))].slice(0, 40);
+            try {
+              localStorage.setItem(STORAGE_KEYS.chatThreads, JSON.stringify(merged));
+            } catch {
+              // Ignora
+            }
+            return merged;
+          });
+        }
+      }
+
+      if (Array.isArray(data.memories)) {
+        const existingKeys = new Set(memories.map((m) => `${m.title.toLowerCase()}::${m.content.slice(0, 60)}`));
+        const newlyAdded: CerebroMemory[] = [];
+        for (const item of data.memories.slice(0, 60)) {
+          if (!item || !item.title || !item.content) continue;
+          const key = `${String(item.title).toLowerCase()}::${String(item.content).slice(0, 60)}`;
+          if (existingKeys.has(key)) continue;
+          existingKeys.add(key);
+          if (uid) {
+            try {
+              const saved = await saveCerebroMemory(uid, {
+                category: item.category || 'knowledge',
+                title: item.title,
+                content: item.content,
+                aliases: item.aliases,
+                sourceUrl: item.sourceUrl,
+              });
+              newlyAdded.push(saved);
+              restoredMems++;
+              continue;
+            } catch {
+              // Fallback local
+            }
+          }
+          newlyAdded.push({
+            ...item,
+            id: item.id || `local_${Date.now()}_${restoredMems}`,
+            createdAt: item.createdAt || new Date().toISOString(),
+            updatedAt: item.updatedAt || new Date().toISOString(),
+          });
+          restoredMems++;
+        }
+        if (newlyAdded.length > 0) {
+          setMemories((prev) => [...newlyAdded, ...prev]);
+        }
+      }
+
+      if (Array.isArray(data.episodes)) {
+        const existingEpIds = new Set(episodes.map((e) => e.id));
+        const newlyAddedEps: ConversationEpisode[] = [];
+        for (const ep of data.episodes.slice(0, 30)) {
+          if (!ep || !ep.transcriptText) continue;
+          const epId = ep.id || `ep_imp_${Date.now()}_${restoredEps}`;
+          if (existingEpIds.has(epId)) continue;
+          existingEpIds.add(epId);
+          if (uid) {
+            try {
+              const saved = await upsertConversationEpisode(uid, epId, {
+                sessionLabel: ep.sessionLabel || 'Sessão Restaurada',
+                summary: ep.summary || 'Diálogo restaurado via backup JSON',
+                transcriptText: ep.transcriptText,
+                turnCount: ep.turnCount || 1,
+                isNew: true,
+              });
+              newlyAddedEps.push(saved);
+              restoredEps++;
+              continue;
+            } catch {
+              // Fallback local
+            }
+          }
+          newlyAddedEps.push({
+            ...ep,
+            id: epId,
+            createdAt: ep.createdAt || new Date().toISOString(),
+            updatedAt: ep.updatedAt || new Date().toISOString(),
+          });
+          restoredEps++;
+        }
+        if (newlyAddedEps.length > 0) {
+          setEpisodes((prev) => [...newlyAddedEps, ...prev]);
+        }
+      }
+
+      if (Array.isArray(data.skills)) {
+        const existingSk = new Set(skills.map((s) => s.title.toLowerCase()));
+        const newlyAddedSk: ValidatedSkill[] = [];
+        for (const sk of data.skills.slice(0, 40)) {
+          if (!sk || !sk.title || !sk.validatedScript) continue;
+          if (existingSk.has(sk.title.toLowerCase())) continue;
+          existingSk.add(sk.title.toLowerCase());
+          if (uid) {
+            try {
+              const saved = await saveValidatedSkill(uid, {
+                title: sk.title,
+                domain: sk.domain || 'code',
+                summary: sk.summary || 'Skill restaurada',
+                validatedScript: sk.validatedScript,
+              });
+              newlyAddedSk.push(saved);
+              restoredSkills++;
+              continue;
+            } catch {
+              // Fallback local
+            }
+          }
+          newlyAddedSk.push({
+            ...sk,
+            id: sk.id || `local_sk_${Date.now()}_${restoredSkills}`,
+            createdAt: sk.createdAt || new Date().toISOString(),
+            updatedAt: sk.updatedAt || new Date().toISOString(),
+          });
+          restoredSkills++;
+        }
+        if (newlyAddedSk.length > 0) {
+          setSkills((prev) => [...newlyAddedSk, ...prev]);
+        }
+      }
+
+      if (Array.isArray(data.mcpServers)) {
+        const existingMcp = new Set(mcpServers.map((m) => `${m.name.toLowerCase()}::${m.endpointOrCommand}`));
+        const newlyAddedMcp: McpServerConfig[] = [];
+        for (const srv of data.mcpServers.slice(0, 20)) {
+          if (!srv || !srv.name || !srv.endpointOrCommand) continue;
+          const key = `${srv.name.toLowerCase()}::${srv.endpointOrCommand}`;
+          if (existingMcp.has(key)) continue;
+          existingMcp.add(key);
+          if (uid) {
+            try {
+              const saved = await saveMcpServer(uid, {
+                name: srv.name,
+                transport: srv.transport === 'local_stdio' ? 'local_stdio' : 'remote_http',
+                endpointOrCommand: srv.endpointOrCommand,
+                args: Array.isArray(srv.args) ? srv.args : [],
+                description: srv.description || 'Plugin MCP restaurado',
+                requireConcession: srv.requireConcession !== false,
+              });
+              newlyAddedMcp.push(saved);
+              restoredMcps++;
+              continue;
+            } catch {
+              // Fallback local
+            }
+          }
+          newlyAddedMcp.push({
+            ...srv,
+            id: srv.id || `local_mcp_${Date.now()}_${restoredMcps}`,
+            createdAt: srv.createdAt || new Date().toISOString(),
+            updatedAt: srv.updatedAt || new Date().toISOString(),
+          });
+          restoredMcps++;
+        }
+        if (newlyAddedMcp.length > 0) {
+          setMcpServers((prev) => [...newlyAddedMcp, ...prev]);
+        }
+      }
+
+      return {
+        ok: true,
+        message: `Backup restaurado: ${restoredMems} memórias, ${restoredEps} episódios, ${restoredSkills} skills e ${restoredMcps} plugins MCP.`,
+      };
+    },
+    [episodes, mcpServers, memories, skills, user]
+  );
 
   const handleVideoFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -3698,7 +4062,7 @@ export default function App() {
                 ? handleSignInGoogle()
                 : agentStatus.connected
                   ? handleResetSession()
-                  : downloadLocalAgentZip(window.location.href)
+                  : downloadLocalAgentZip(window.location.href, aiStudioAppUrl)
             }
             className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors duration-150 hover:bg-amber-400 whitespace-nowrap shrink-0"
           >
@@ -4631,6 +4995,8 @@ export default function App() {
             onDeleteMemory={handleDeleteMemory}
             onDeleteEpisode={handleDeleteEpisode}
             onDeleteSkill={handleDeleteSkill}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
           />
         </main>
       )}
@@ -4662,14 +5028,18 @@ export default function App() {
           <LocalAgentView
             agentUrl={agentUrl}
             agentToken={agentToken}
+            aiStudioAppUrl={aiStudioAppUrl}
             agentStatus={agentStatus}
             checkingAgent={checkingAgent}
+            syncingAiStudioUrl={syncingAiStudioUrl}
             togglingWake={togglingWake}
             scanningDrives={scanningDrives}
             browserFolderName={browserFolderHandle?.name ?? null}
             browserFolderEntries={browserFolderEntries}
             onChangeUrl={setAgentUrl}
             onChangeToken={setAgentToken}
+            onChangeAiStudioAppUrl={setAiStudioAppUrl}
+            onSyncAiStudioAppUrl={() => void handleSyncAiStudioAppUrl()}
             onTestConnection={() => void handleTestAgentConnection(false)}
             onScanDrives={() => void handleScanDrives(false)}
             onToggleWindowsWake={(enabled) => void handleToggleWindowsWake(enabled)}

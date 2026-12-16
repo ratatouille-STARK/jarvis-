@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Brain,
   ChevronDown,
   ChevronUp,
+  Download,
   ExternalLink,
   History,
   LogIn,
@@ -12,6 +13,7 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Upload,
   Volume2,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
@@ -73,6 +75,8 @@ interface CerebroViewProps {
   onDeleteMemory: (id: string) => Promise<void>;
   onDeleteEpisode: (id: string) => Promise<void>;
   onDeleteSkill: (id: string) => Promise<void>;
+  onExportBackup?: () => void;
+  onImportBackup?: (rawJson: unknown) => Promise<{ ok: boolean; message: string }>;
 }
 
 const PERSONALITY_OPTIONS: Array<{
@@ -181,6 +185,8 @@ export function CerebroView({
   onDeleteMemory,
   onDeleteEpisode,
   onDeleteSkill,
+  onExportBackup,
+  onImportBackup,
 }: CerebroViewProps) {
   const [category, setCategory] = useState<CerebroMemory['category']>('project');
   const [title, setTitle] = useState('');
@@ -192,6 +198,30 @@ export function CerebroView({
   const [episodeSearch, setEpisodeSearch] = useState('');
   const [expandedEpisodeId, setExpandedEpisodeId] = useState<string | null>(null);
   const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null);
+  const [backupFeedback, setBackupFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [importingBackup, setImportingBackup] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onImportBackup) return;
+    setImportingBackup(true);
+    setBackupFeedback(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await onImportBackup(parsed);
+      setBackupFeedback({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setBackupFeedback({
+        ok: false,
+        text: err instanceof Error ? `Arquivo JSON inválido: ${err.message}` : 'Falha ao ler o backup JSON.',
+      });
+    } finally {
+      setImportingBackup(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -265,6 +295,67 @@ export function CerebroView({
           </div>
         )}
       </div>
+
+      {/* Backup e Restauracao JSON */}
+      <section className="rounded-xl border border-emerald-500/25 bg-[#0D121D] p-5">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div>
+            <h3 className="font-display text-base font-semibold text-slate-100">
+              Backup &amp; Restauração Portátil (.json)
+            </h3>
+            <p className="mt-1 text-xs text-slate-400">
+              Exporte ou restaure memórias, histórico de conversas, skills validadas, plugins MCP, políticas de permissão e preferências em um único arquivo JSON.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => void handleBackupFileSelected(e)}
+              className="hidden"
+            />
+            {onExportBackup && (
+              <button
+                type="button"
+                onClick={() => {
+                  onExportBackup();
+                  setBackupFeedback({
+                    ok: true,
+                    text: 'Backup JSON gerado e baixado com sucesso.',
+                  });
+                }}
+                className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25 whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Exportar Backup (.json)
+              </button>
+            )}
+            {onImportBackup && (
+              <button
+                type="button"
+                disabled={importingBackup}
+                onClick={() => backupInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-lg border border-white/[0.1] bg-[#131A29] px-3.5 py-2 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/[0.08] disabled:opacity-50 whitespace-nowrap"
+              >
+                <Upload className="h-3.5 w-3.5 text-amber-400" />
+                {importingBackup ? 'Restaurando...' : 'Restaurar Backup (.json)'}
+              </button>
+            )}
+          </div>
+        </div>
+        {backupFeedback && (
+          <p
+            className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+              backupFeedback.ok
+                ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-300'
+                : 'border-rose-500/35 bg-rose-950/30 text-rose-300'
+            }`}
+          >
+            {backupFeedback.text}
+          </p>
+        )}
+      </section>
 
       <div className="grid gap-6 lg:grid-cols-2">
         <section className="space-y-5 rounded-xl border border-white/[0.07] bg-[#131A29] p-6">

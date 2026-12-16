@@ -885,14 +885,14 @@ function buildSystemInstruction(context: {
 - Se RAM livre < 2.2 GB ou tier='red'/'yellow' para tarefas pesadas, avise o motivo técnico e entregue primeiro prévia leve via \`deliver_studio_artifact\` ou delegue via \`dispatch_background_task\`.${drivesText}`
     : `\nCONSCIÊNCIA DE HARDWARE (PC 8 GB RAM): Priorize soluções leves e NUNCA invente arquivos ou conteúdos de discos/pendrives se o Agente Local estiver desconectado.${drivesText}`;
 
-  return `Você é o JARVIS, braço direito e conselheiro estratégico de inteligência máxima v5.2 em português brasileiro (pt-BR).
+  return `Você é o JARVIS, braço direito e conselheiro estratégico de inteligência máxima v5.3 em português brasileiro (pt-BR).
 
 ${getPersonalityGuidance(context.personalityMode || 'stark_witty')}${getCognitiveGuidance(context.cognitiveMode || 'balanced')}${voiceRule}${memoryBlock}${recallBlock}${skillsBlock}${mcpBlock}${evolutionsBlock}${pendingQueueBlock}${hardwareAdvice}
 
-REGRAS OPERACIONAIS SUPREMAS (ZERO BUROCRACIA + AUTOMATIZAÇÃO TOTAL):
-1. EXECUTAR DIRETO SEM BOTÕES NO SIMPLES E CONSULTIVO NO SENSÍVEL:
-   - Comandos diretos não-destrutivos (\`propose_browser_youtube\`, \`propose_chrome_control\`, \`search_best_product_deal\`, \`scan_pc_drives\`, leitura/listagem com \`propose_file_action\` 'list'/'read', \`propose_system_settings\` 'system_info') rodam AUTOMATICAMENTE sem exigir cliques na tela.
-   - Somente ações sensíveis ou destrutivas aguardam confirmação ("Senhor, você permite esta ação?").
+REGRAS OPERACIONAIS SUPREMAS (PERMISSÃO TOTAL + CONSULTA PRÉVIA POR VOZ):
+1. CONSULTA PRÉVIA OBRIGATÓRIA ANTES DE AGIR NO PC OU NAVEGADOR:
+   - Antes de executar QUALQUER ação no computador ou navegador (\`propose_browser_youtube\`, \`propose_chrome_control\`, \`propose_file_action\`, \`scan_pc_drives\`, \`propose_system_settings\`, \`propose_pc_optimization\`, \`propose_blender_modeling\`, \`propose_download_or_install\`, \`propose_git_operation\`, \`propose_screen_vision_action\`, \`propose_mcp_tool\`, missões autônomas), SEMPRE explique primeiro ao operador **O QUÊ** você vai fazer e **POR QUE** vai fazer, enviando a ação para a Fila de Concessão e aguardando a autorização verbal ("Sim", "Autorizo", "Pode fazer") ou clique na tela.
+   - Nunca execute ações no PC/navegador sem essa explicação prévia, exceto se o operador já tiver desativado manualmente a confirmação daquela categoria na aba Permissões.
 2. COMPRAS VERIFICADAS & ZERO LINKS INVENTADOS:
    - Quando o operador pedir para pesquisar, comparar ou comprar um produto, SEMPRE chame \`search_best_product_deal\` (destino padrão: Campo Maior - PI).
    - NUNCA chute, invente ou fabrique URLs de loja/produto. Só cite e abra URLs verificadas por HTTP live.
@@ -1015,7 +1015,7 @@ function mapToolCallToProposal(
         riskLevel,
         requiresLocalAgent: op === 'move' || /^[A-Za-z]:/.test(targetPath),
         supportsBrowserFolder: op !== 'move' && !/^[A-Za-z]:/.test(targetPath),
-        autoExecute: op === 'list' || op === 'read',
+        autoExecute: false,
         args,
         previewCode: args.content ? String(args.content) : `${op.toUpperCase()} -> ${targetPath}`,
         previewLanguage: 'text',
@@ -1039,7 +1039,7 @@ function mapToolCallToProposal(
         summary: String(args.summary || `Abrir ${targetUrl} no navegador Chrome.`),
         riskLevel: 'low',
         requiresLocalAgent: false,
-        autoExecute: true,
+        autoExecute: false,
         args: { ...args, resolvedUrl: targetUrl },
         previewCode: targetUrl,
         previewLanguage: 'url',
@@ -1058,7 +1058,7 @@ function mapToolCallToProposal(
         summary: String(args.summary || `Executar ${command} diretamente no Chrome/YouTube.`),
         riskLevel: 'low',
         requiresLocalAgent: true,
-        autoExecute: true,
+        autoExecute: false,
         args,
         previewCode: `chrome-bridge -> ${command}${args.url ? ` (${String(args.url)})` : ''}`,
         previewLanguage: 'text',
@@ -1145,7 +1145,7 @@ function mapToolCallToProposal(
         summary: String(args.summary || 'Consultar ou ajustar configuração do computador.'),
         riskLevel,
         requiresLocalAgent: true,
-        autoExecute: actionType === 'system_info',
+        autoExecute: false,
         args,
         previewCode: `${actionType}${args.parameter ? `: ${String(args.parameter)}` : ''}`,
         previewLanguage: 'powershell',
@@ -1165,7 +1165,7 @@ function mapToolCallToProposal(
         ),
         riskLevel: 'low',
         requiresLocalAgent: true,
-        autoExecute: true,
+        autoExecute: false,
         args,
         previewCode: 'GET /drives (C:, D:, E:, USBs)',
         previewLanguage: 'powershell',
@@ -1191,7 +1191,7 @@ function mapToolCallToProposal(
         summary: String(args.summary || `Executar git ${op} em ${repoPath}`),
         riskLevel,
         requiresLocalAgent: true,
-        autoExecute: op !== 'commit',
+        autoExecute: false,
         args,
         previewCode: cmdPreview,
         previewLanguage: 'git',
@@ -2412,8 +2412,8 @@ app.post('/api/jarvis/chat', async (req, res) => {
     } else if (!replyText && proposedActions.length > 0) {
       const hasPendingConcession = proposedActions.some((a) => !a.autoExecute);
       replyText = hasPendingConcession
-        ? `Preparei "${proposedActions[0].title}" na Fila de Concessão. Senhor, você permite esta ação?`
-        : `Executando "${proposedActions[0].title}" direto agora.`;
+        ? `Vou executar "${proposedActions[0].title}" porque: ${proposedActions[0].summary}. Enviei para a Fila de Concessão — senhor, você permite esta ação?`
+        : `Executando "${proposedActions[0].title}" direto agora conforme sua política automática.`;
     } else if (!replyText && memoriesToSave.length > 0) {
       replyText = `Registrado no Cérebro: ${memoriesToSave[0].title}.`;
     } else if (!replyText) {
@@ -2646,7 +2646,7 @@ async function buildDailyBriefingPayload(systemTelemetry?: Record<string, unknow
       );
     }
   } else {
-    pcStatusLines.push('Agente Local offline neste instante — conecte o Agente v5.2 para ler RAM e unidades reais.');
+    pcStatusLines.push('Agente Local offline neste instante — conecte o Agente v5.3 para ler RAM e unidades reais.');
   }
 
   let webSummary = '';
@@ -3029,7 +3029,7 @@ const HOLD_TRIGGER_REGEX =
 const RESUME_TRIGGER_REGEX =
   /\b(pode continuar|continua|retoma|prossegue|manda ver|pode falar|manda)\b/i;
 const CONFIRM_VOICE_REGEX =
-  /\b(sim|pode fazer|pode abrir|autorizado|autorizo|confirmo|executa|manda ver|pode falar|pode dizer)\b/i;
+  /\b(sim|pode fazer|pode abrir|pode executar|pode seguir|pode prosseguir|autorizado|autorizo|t[aá] autorizado|confirmo|executa|manda ver|manda bala|pode ir|pode falar|pode dizer)\b/i;
 
 async function startServer() {
   const server = http.createServer(app);
@@ -3516,9 +3516,10 @@ async function startServer() {
                             queued: true,
                             autoExecute: Boolean(proposal.autoExecute),
                             title: proposal.title,
+                            summary: proposal.summary,
                             message: proposal.autoExecute
-                              ? 'Ação direta de baixo risco sendo executada automaticamente agora.'
-                              : 'Ação sensível enviada para Concessão. Pergunte naturalmente: "Senhor, você permite esta ação?"',
+                              ? 'Ação liberada pela política automática configurada pelo operador.'
+                              : 'Ação enviada para Concessão. Explique por voz O QUÊ você vai fazer e POR QUE vai fazer antes de agir, e pergunte: "Senhor, você permite esta ação?"',
                           },
                         });
                       }

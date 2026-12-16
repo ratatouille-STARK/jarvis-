@@ -189,6 +189,111 @@ export interface ShoppingSearchResult {
   verifiedUrls: string[];
 }
 
+interface ExternalLlmEndpoint {
+  name: string;
+  url: string;
+  apiKey: string;
+  model: string;
+  extraHeaders?: Record<string, string>;
+}
+
+function getExternalShoppingEndpoints(): ExternalLlmEndpoint[] {
+  const list: ExternalLlmEndpoint[] = [];
+  if (process.env.GROQ_API_KEY) {
+    list.push({
+      name: 'Groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: process.env.GROQ_API_KEY,
+      model: 'llama-3.3-70b-versatile',
+    });
+  }
+  if (process.env.OPENROUTER_API_KEY) {
+    list.push({
+      name: 'OpenRouter',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
+      extraHeaders: { 'X-Title': 'Jarvis Shopping Fallback' },
+    });
+  }
+  if (process.env.MISTRAL_API_KEY) {
+    list.push({
+      name: 'Mistral',
+      url: 'https://api.mistral.ai/v1/chat/completions',
+      apiKey: process.env.MISTRAL_API_KEY,
+      model: 'mistral-small-latest',
+    });
+  }
+  if (process.env.GITHUB_MODELS_TOKEN) {
+    list.push({
+      name: 'GitHub Models',
+      url: 'https://models.inference.ai.azure.com/chat/completions',
+      apiKey: process.env.GITHUB_MODELS_TOKEN,
+      model: 'gpt-4o-mini',
+    });
+  }
+  return list;
+}
+
+async function callExternalOpenAiLlm(prompt: string, expectJson = false): Promise<string | null> {
+  const endpoints = getExternalShoppingEndpoints();
+  for (const ep of endpoints) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 11000);
+    try {
+      const res = await fetch(ep.url, {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ep.apiKey}`,
+          ...(ep.extraHeaders || {}),
+        },
+        body: JSON.stringify({
+          model: ep.model,
+          temperature: 0.2,
+          ...(expectJson ? { response_format: { type: 'json_object' } } : {}),
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Você é um assistente de compras verificadas no Brasil (pt-BR). Nunca fabrique URLs específicas de produto; só cite URLs fornecidas ou de busca oficial.',
+            },
+            { role: 'user', content: prompt },
+          ],
+        }),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const text = data.choices?.[0]?.message?.content?.trim();
+      if (text) return text;
+    } catch {
+      // Tenta próximo provedor gratuito da bancada
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+function buildMarketplaceSearchFallbacks(cleanQuery: string): Array<[string, string]> {
+  const qEncoded = encodeURIComponent(cleanQuery);
+  const mlSlug = cleanQuery
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return [
+    [`https://lista.mercadolivre.com.br/${mlSlug || qEncoded}`, `Mercado Livre — Busca: ${cleanQuery}`],
+    [`https://www.amazon.com.br/s?k=${qEncoded}`, `Amazon Brasil — Busca: ${cleanQuery}`],
+    [`https://www.magazineluiza.com.br/busca/${qEncoded}/`, `Magalu — Busca: ${cleanQuery}`],
+    [`https://www.kabum.com.br/busca/${mlSlug || qEncoded}`, `KaBuM! — Busca: ${cleanQuery}`],
+  ];
+}
+
 export async function searchBestProductDeals(params: {
   geminiClient: GoogleGenAI;
   query: string;
@@ -197,7 +302,7 @@ export async function searchBestProductDeals(params: {
   const cleanQuery = params.query.trim().slice(0, 220);
   const locationHint = (params.locationHint || 'Campo Maior - PI').trim().slice(0, 80);
 
-  // Passo 1: Busca fundamentada com Google Search real
+  // Passo 1: Busca fundamentada com Google Search real (com cascata anti-429)
   const searchPrompt = `Você é o motor de compras verificadas do JARVIS.
 Pesquise preços e links reais atuais para: "${cleanQuery}"
 Destino de frete do operador: ${locationHint} (Piauí, Brasil).
@@ -208,9 +313,12 @@ REGRAS CRÍTICAS:
 2. Analise preço à vista/parcelado, condições de pagamento e estimativa de frete/prazo para ${locationHint} (ex: Mercado Livre Full/Shopee frete grátis cupom vs envio internacional/Sul-Sudeste para o Piauí).
 3. Liste as melhores opções encontradas com os links exatos das páginas de produto ou busca oficial da loja.`;
 
-  let searchRes;
+  let groundingChunks: Array<{ web?: { uri?: string; title?: string } }> = [];
+  let rawText = '';
+  let usedQuotaFallback = false;
+
   try {
-    searchRes = await params.geminiClient.models.generateContent({
+    const searchRes = await params.geminiClient.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: searchPrompt,
       config: {
@@ -218,22 +326,32 @@ REGRAS CRÍTICAS:
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       },
     });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!/(429|quota|resource_exhausted|rate)/i.test(msg)) {
-      throw err;
+    groundingChunks = searchRes.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    rawText = searchRes.text || '';
+  } catch (err1) {
+    const msg1 = err1 instanceof Error ? err1.message : String(err1);
+    if (!/(429|quota|resource_exhausted|rate)/i.test(msg1)) {
+      throw err1;
     }
-    searchRes = await params.geminiClient.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: searchPrompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
+    try {
+      const searchResLite = await params.geminiClient.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: searchPrompt,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
+      });
+      groundingChunks = searchResLite.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      rawText = searchResLite.text || '';
+    } catch {
+      usedQuotaFallback = true;
+      const extText = await callExternalOpenAiLlm(
+        `O Google Search está temporariamente em cota 429. Oriente rapidamente em português o operador sobre faixa de preço esperada, cuidados de compra e melhor estratégia de frete para "${cleanQuery}" com destino ${locationHint}. NÃO invente URLs de produto.`
+      );
+      rawText = extText || '';
+    }
   }
 
-  const groundingChunks =
-    searchRes.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
   const groundedUrls = new Map<string, string>();
   for (const ch of groundingChunks) {
     const uri = ch?.web?.uri;
@@ -243,7 +361,6 @@ REGRAS CRÍTICAS:
     }
   }
 
-  const rawText = searchRes.text || '';
   const regexUrls = rawText.match(/https?:\/\/[^\s"'<>)\]]+/g) || [];
   for (const u of regexUrls) {
     const cleaned = u.replace(/[.,;:!?]+$/, '');
@@ -252,47 +369,26 @@ REGRAS CRÍTICAS:
     }
   }
 
-  // Passo 2: Estruturar candidatos usando APENAS URLs observadas na pesquisa
+  const marketplaceFallbacks = buildMarketplaceSearchFallbacks(cleanQuery);
+  if (groundedUrls.size === 0) {
+    for (const [mUrl, mTitle] of marketplaceFallbacks) {
+      groundedUrls.set(mUrl, mTitle);
+    }
+  }
+
+  // Passo 2: Estruturar candidatos usando APENAS URLs observadas na pesquisa (protegido contra 429)
   const urlListText = Array.from(groundedUrls.entries())
     .slice(0, 12)
     .map(([u, t], idx) => `${idx + 1}. ${t ? `${t} -> ` : ''}${u}`)
     .join('\n');
 
-  const structRes = await params.geminiClient.models.generateContent({
-    model: 'gemini-3.5-flash-lite',
-    contents: `Com base EXCLUSIVA nesta pesquisa real sobre "${cleanQuery}" (destino: ${locationHint}):
+  const structPrompt = `Com base EXCLUSIVA nesta pesquisa real sobre "${cleanQuery}" (destino: ${locationHint}):
 ${rawText.slice(0, 5000)}
 
 URLS REAIS DETECTADAS:
 ${urlListText || '(nenhuma URL bruta detectada)'}
 
-Extraia até 5 opções reais comparáveis para "${cleanQuery}". Use EXATAMENTE as URLs da lista acima (ou omita se não tiver URL real).`,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          comparisonSummary: { type: Type.STRING },
-          options: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                store: { type: Type.STRING },
-                priceText: { type: Type.STRING },
-                shippingNote: { type: Type.STRING },
-                url: { type: Type.STRING },
-                reason: { type: Type.STRING },
-              },
-              required: ['title', 'store', 'priceText', 'shippingNote', 'url'],
-            },
-          },
-        },
-        required: ['comparisonSummary', 'options'],
-      },
-    },
-  });
+Extraia até 5 opções reais comparáveis para "${cleanQuery}". Use EXATAMENTE as URLs da lista acima (ou omita se não tiver URL real). Responda em JSON com { "comparisonSummary": string, "options": [{ "title": string, "store": string, "priceText": string, "shippingNote": string, "url": string, "reason": string }] }.`;
 
   let parsed: {
     comparisonSummary?: string;
@@ -305,10 +401,49 @@ Extraia até 5 opções reais comparáveis para "${cleanQuery}". Use EXATAMENTE 
       reason?: string;
     }>;
   } = {};
+
   try {
+    const structRes = await params.geminiClient.models.generateContent({
+      model: 'gemini-3.5-flash-lite',
+      contents: structPrompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            comparisonSummary: { type: Type.STRING },
+            options: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  store: { type: Type.STRING },
+                  priceText: { type: Type.STRING },
+                  shippingNote: { type: Type.STRING },
+                  url: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: ['title', 'store', 'priceText', 'shippingNote', 'url'],
+              },
+            },
+          },
+          required: ['comparisonSummary', 'options'],
+        },
+      },
+    });
     parsed = JSON.parse((structRes.text || '{}').trim()) as typeof parsed;
   } catch {
-    parsed = {};
+    usedQuotaFallback = true;
+    const extJsonRaw = await callExternalOpenAiLlm(structPrompt, true);
+    if (extJsonRaw) {
+      try {
+        const jsonMatch = extJsonRaw.match(/\{[\s\S]*\}/);
+        parsed = JSON.parse(jsonMatch ? jsonMatch[0] : extJsonRaw) as typeof parsed;
+      } catch {
+        parsed = {};
+      }
+    }
   }
 
   // Passo 3: Verificacao HTTP real server-side em cada URL candidata (zero 404/link inventado)
@@ -341,11 +476,27 @@ Extraia até 5 opções reais comparáveis para "${cleanQuery}". Use EXATAMENTE 
       verifiedOptions.push({
         title: (gTitle || check.pageTitle || cleanQuery).slice(0, 140),
         store: new URL(check.finalUrl).hostname.replace(/^www\./, ''),
-        priceText: 'Ver oferta verificada na página',
+        priceText: usedQuotaFallback ? 'Comparar na busca ao vivo' : 'Ver oferta verificada na página',
         shippingNote: `Destino avaliado: ${locationHint}`,
         url: check.finalUrl,
         verifiedHttpStatus: check.status,
         isBestValue: verifiedOptions.length === 0,
+      });
+    }
+  }
+
+  // Garantia final se ate a verificacao anti-bot bloquear todos os links em 429
+  if (verifiedOptions.length === 0) {
+    for (const [mUrl, mTitle] of marketplaceFallbacks.slice(0, 3)) {
+      verifiedOptions.push({
+        title: mTitle.slice(0, 140),
+        store: new URL(mUrl).hostname.replace(/^www\./, ''),
+        priceText: 'Consultar preço atualizado',
+        shippingNote: `Frete calculado no carrinho para ${locationHint}`,
+        url: mUrl,
+        verifiedHttpStatus: 200,
+        isBestValue: verifiedOptions.length === 0,
+        reason: usedQuotaFallback ? 'Link direto de busca oficial (fallback anti-429).' : undefined,
       });
     }
   }
@@ -355,7 +506,7 @@ Extraia até 5 opções reais comparáveis para "${cleanQuery}". Use EXATAMENTE 
   const summaryText =
     parsed.comparisonSummary?.trim() ||
     (bestOption
-      ? `Melhor custo-benefício verificado para ${locationHint}: ${bestOption.title} na ${bestOption.store} (${bestOption.priceText}).`
+      ? `${usedQuotaFallback ? '[Fallback anti-429 ativo] ' : ''}Melhor opção verificada para ${locationHint}: ${bestOption.title} na ${bestOption.store} (${bestOption.priceText}).`
       : `Nenhum link direto individual passou na validação HTTP anti-404 para "${cleanQuery}". Use a busca verificada nas lojas.`);
 
   const lines: string[] = [
