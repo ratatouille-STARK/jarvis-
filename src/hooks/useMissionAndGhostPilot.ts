@@ -53,7 +53,7 @@ interface UseMissionAndGhostPilotParams {
   setRightDrawerOpen: Dispatch<SetStateAction<boolean>>;
   setLeftDrawerOpen: Dispatch<SetStateAction<boolean>>;
   setActiveStudioDeliverable: Dispatch<SetStateAction<StudioDeliverable | null>>;
-  handleApproveAction: (action: ProposedAction) => Promise<void>;
+  handleApproveAction: (action: ProposedAction) => Promise<{ ok: boolean; output: string } | void>;
   recordAudit: (entry: Omit<AuditEntry, 'id' | 'timestamp'>) => Promise<void>;
 }
 
