@@ -1912,11 +1912,14 @@ export default function App() {
             localStorage.setItem(STORAGE_KEYS.agentToken, activeToken);
           } catch {}
         } else {
-          if (!silent) {
-            const health = await probeLocalAgentHealth(agentUrl);
-            const diagError = health.ok
-              ? `Agente ativo em 127.0.0.1:8765 (v${health.version || '?'}), mas a janela de pareamento automático expirou (${claimed.error || 'sem token'}). Execute Conectar-Jarvis.bat ou cole o .jarvis-token.`
-              : 'Agente não detectado em 127.0.0.1:8765. Execute Conectar-Jarvis.bat no PC ou libere "Acesso à rede local" neste site no ícone à esquerda da URL do Chrome.';
+          const health = await probeLocalAgentHealth(agentUrl);
+          if (!silent || health.status === 401) {
+            const diagError =
+              health.status === 401
+                ? 'Uma versão ANTIGA do agente ainda está travada na porta 8765 (até /health retornou HTTP 401). Baixe o ZIP v5.6.1, extraia em C:\\JarvisAgente e execute Conectar-Jarvis.bat como Administrador para encerrar o processo antigo.'
+                : health.ok
+                  ? `Agente ativo em 127.0.0.1:8765 (v${health.version || '?'}), mas a janela de pareamento automático expirou (${claimed.error || 'sem token'}). Execute Conectar-Jarvis.bat ou cole o .jarvis-token.`
+                  : 'Agente não detectado em 127.0.0.1:8765. Execute Conectar-Jarvis.bat no PC ou libere "Acesso à rede local" neste site no ícone à esquerda da URL do Chrome.';
             setAgentStatus({
               connected: false,
               url: agentUrl,

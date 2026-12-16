@@ -9,6 +9,8 @@ import type {
 
 export async function probeLocalAgentHealth(agentUrl: string): Promise<{
   ok: boolean;
+  status?: number;
+  error?: string;
   version?: string;
   clientActive?: boolean;
   callerOriginAllowed?: boolean;
@@ -16,10 +18,22 @@ export async function probeLocalAgentHealth(agentUrl: string): Promise<{
   const cleanUrl = agentUrl.replace(/\/+$/, '');
   try {
     const res = await fetch(`${cleanUrl}/health`, { method: 'GET' });
-    if (!res.ok) return { ok: false };
-    const data = (await res.json()) as Record<string, unknown>;
+    let data: Record<string, unknown> = {};
+    try {
+      data = (await res.json()) as Record<string, unknown>;
+    } catch {
+      // Corpo opcional
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: data.error ? String(data.error) : `HTTP ${res.status}`,
+      };
+    }
     return {
       ok: Boolean(data.ok),
+      status: res.status,
       version: data.version ? String(data.version) : undefined,
       clientActive: Boolean(data.clientActive),
       callerOriginAllowed: typeof data.callerOriginAllowed === 'boolean' ? data.callerOriginAllowed : undefined,
@@ -53,6 +67,18 @@ export async function checkLocalAgentStatus(
     });
     const data = (await res.json()) as Record<string, unknown>;
     if (!res.ok || !data.ok) {
+      if (res.status === 401) {
+        const health = await probeLocalAgentHealth(cleanUrl);
+        if (health.status === 401) {
+          return {
+            connected: false,
+            url: cleanUrl,
+            error:
+              'Uma versão ANTIGA do agente ainda está travada na porta 8765 (até /health retornou HTTP 401). Baixe o ZIP v5.6.1, extraia em C:\\JarvisAgente e execute Conectar-Jarvis.bat (como Administrador se o processo antigo estiver elevado).',
+            lastCheckedAt: new Date().toISOString(),
+          };
+        }
+      }
       return {
         connected: false,
         url: cleanUrl,
@@ -64,7 +90,7 @@ export async function checkLocalAgentStatus(
     return {
       connected: true,
       url: cleanUrl,
-      version: String(data.version || '5.6.0'),
+      version: String(data.version || '5.6.1'),
       platform: String(data.platform || ''),
       hostname: String(data.hostname || ''),
       username: String(data.username || ''),
@@ -105,9 +131,12 @@ export async function checkLocalAgentStatus(
   } catch {
     const health = await probeLocalAgentHealth(cleanUrl);
     const originHint = typeof window !== 'undefined' ? window.location.origin : '';
-    const diagnostic = health.ok
-      ? `Agente ativo em 127.0.0.1:8765 (v${health.version || '?'}), mas a resposta de /status foi bloqueada por CORS/origem (${originHint}). Baixe o ZIP v5.6 e execute Conectar-Jarvis.bat para liberar esta conta automaticamente.`
-      : 'Agente local não respondeu em 127.0.0.1:8765. Execute Conectar-Jarvis.bat no PC. Se já estiver rodando, libere "Acesso à rede local" neste site no ícone à esquerda da URL do Chrome.';
+    const diagnostic =
+      health.status === 401
+        ? 'Uma versão ANTIGA do agente ainda está ocupando a porta 8765 (/health devolveu HTTP 401). Baixe o ZIP v5.6.1, extraia em C:\\JarvisAgente e execute Conectar-Jarvis.bat como Administrador para encerrar o processo antigo.'
+        : health.ok
+          ? `Agente ativo em 127.0.0.1:8765 (v${health.version || '?'}), mas a resposta de /status foi bloqueada por CORS/origem (${originHint}). Baixe o ZIP v5.6.1 e execute Conectar-Jarvis.bat para liberar esta conta automaticamente.`
+          : 'Agente local não respondeu em 127.0.0.1:8765. Execute Conectar-Jarvis.bat no PC. Se já estiver rodando, libere "Acesso à rede local" neste site no ícone à esquerda da URL do Chrome.';
     return {
       connected: false,
       url: cleanUrl,

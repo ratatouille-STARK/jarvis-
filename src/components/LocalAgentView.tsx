@@ -100,7 +100,7 @@ export function LocalAgentView({
             Agente Local &amp; Proteção de Hardware
           </h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-slate-400">
-            Instale a ponte v5.6 multi-conta em até 3 cliques (<code className="font-mono text-slate-200">Conectar-Jarvis.bat</code> + atalho <strong>Jarvis Central</strong>): libera automaticamente qualquer nova conta/domínio do AI Studio, evita abrir perfis errados com Erro 403 e valida a porta 8765 em tempo real.
+            Instale a ponte v5.6.1 multi-conta em até 3 cliques (<code className="font-mono text-slate-200">Conectar-Jarvis.bat</code> + atalho <strong>Jarvis Central</strong>): libera automaticamente qualquer nova conta/domínio do AI Studio, encerra processos antigos travados na porta 8765 e valida a conexão em tempo real.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -112,7 +112,7 @@ export function LocalAgentView({
             className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-4 w-4" />
-            {downloading ? 'Gerando pacote...' : 'Baixar Agente Local (ZIP v5.6)'}
+            {downloading ? 'Gerando pacote...' : 'Baixar Agente Local (ZIP v5.6.1)'}
           </button>
         </div>
       </div>
@@ -129,7 +129,7 @@ export function LocalAgentView({
             <li className="flex gap-3">
               <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">01.</span>
               <span className="flex flex-wrap items-center gap-1.5">
-                Clique em <strong>Baixar Agente Local (ZIP v5.6)</strong> e extraia para{' '}
+                Clique em <strong>Baixar Agente Local (ZIP v5.6.1)</strong> e extraia para{' '}
                 <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
                   C:\JarvisAgente
                 </code>
@@ -352,7 +352,7 @@ export function LocalAgentView({
                   : 'Disponível'}
               </p>
               <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                Agente v{agentStatus.version || '5.6.0'} · {isAgentAtLeast(agentStatus.version, '5.6.0') ? 'Atualizado' : 'Atualizar para v5.6'}
+                Agente v{agentStatus.version || '5.6.1'} · {isAgentAtLeast(agentStatus.version, '5.6.1') ? 'Atualizado' : 'Atualizar para v5.6.1'}
               </p>
             </div>
             <div className="rounded-lg border border-white/[0.06] bg-[#0D121D] p-3.5">
@@ -533,9 +533,9 @@ export function LocalAgentView({
               </div>
             ) : (
               <p className="mt-2 text-xs text-slate-500">
-                {isAgentAtLeast(agentStatus.version, '5.6.0')
+                {isAgentAtLeast(agentStatus.version, '5.6.1')
                   ? 'Clique em "Escanear Discos Agora" para mapear todas as unidades conectadas.'
-                  : 'Baixe o ZIP v5.6 e execute Conectar-Jarvis.bat para ativar o pareamento multi-conta no AI Studio e o diagnóstico real.'}
+                  : 'Baixe o ZIP v5.6.1 e execute Conectar-Jarvis.bat para encerrar qualquer versão antiga na porta 8765 e ativar o diagnóstico real.'}
               </p>
             )}
           </div>

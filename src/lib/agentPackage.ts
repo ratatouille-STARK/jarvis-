@@ -152,7 +152,12 @@ const LOCAL_CONFIG_FILE = path.join(__dirname, '.jarvis-agent-config.json');
 const BOOT_LOCK_FILE = path.join(os.tmpdir(), 'jarvis_boot_greeted.lock');
 const PAIR_WINDOW_FILE = path.join(__dirname, '.jarvis-pair-window');
 const AGENT_STARTED_AT = Date.now();
-const AGENT_VERSION = '5.6.0';
+const AGENT_VERSION = '5.6.1';
+const AGENT_DIR_HASH = crypto
+  .createHash('sha256')
+  .update(path.resolve(__dirname).toLowerCase())
+  .digest('hex')
+  .slice(0, 10);
 
 const DEFAULT_ALLOWED_ORIGINS = new Set([
   '${DEV_COCKPIT_ORIGIN}',
@@ -1871,6 +1876,8 @@ async function main() {
           ok: true,
           service: 'jarvis-pc-agent',
           version: AGENT_VERSION,
+          pid: process.pid,
+          dirHash: AGENT_DIR_HASH,
           clientActive,
           callerOriginAllowed: origin ? isTrustedOrigin(origin) : true,
         })
@@ -2581,7 +2588,7 @@ if (process.platform === 'win32') {
     '$lnk.WorkingDirectory = $agentDir',
     '$lnk.WindowStyle = 1',
     'if ($iconExe) { $lnk.IconLocation = "$iconExe,0" }',
-    "$lnk.Description = 'Conectar Jarvis v5.6 (inicia agente 8765 e conecta sua aba ou abre AI Studio)'",
+    "$lnk.Description = 'Conectar Jarvis v5.6.1 (inicia agente 8765 e conecta sua aba ou abre AI Studio)'",
     '$lnk.Save()',
     'Write-Output ("ATALHO_OK:" + $lnkPath)',
   ].join('\\n');
@@ -2603,6 +2610,8 @@ function buildConnectJarvisMjs(cockpitUrl: string): string {
   const cleanUrl = resolveExternalCockpitUrl(cockpitUrl);
   return `import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -2610,6 +2619,11 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.JARVIS_PORT || 8765);
+const EXPECTED_DIR_HASH = crypto
+  .createHash('sha256')
+  .update(path.resolve(__dirname).toLowerCase())
+  .digest('hex')
+  .slice(0, 10);
 const STOP_FLAG = path.join(__dirname, '.jarvis-stop');
 const LOG_PATH = path.join(__dirname, 'jarvis-agent.log');
 const noOpenBrowser = process.argv.includes('--no-open');
@@ -2617,6 +2631,20 @@ const forceOpenBrowser = process.argv.includes('--force-open');
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function isTcpPortListening(port) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const done = (busy) => {
+      try { socket.destroy(); } catch {}
+      resolve(busy);
+    };
+    socket.setTimeout(600);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
 }
 
 function getHealthInfo() {
@@ -2629,25 +2657,34 @@ function getHealthInfo() {
           const json = JSON.parse(body || '{}');
           resolve({
             ok: res.statusCode === 200 && Boolean(json.ok),
+            status: res.statusCode || 0,
+            error: json.error ? String(json.error) : '',
             clientActive: Boolean(json.clientActive),
             version: json.version ? String(json.version) : '',
+            dirHash: json.dirHash ? String(json.dirHash) : '',
+            pid: typeof json.pid === 'number' ? json.pid : 0,
           });
         } catch {
-          resolve({ ok: false, clientActive: false, version: '' });
+          resolve({
+            ok: false,
+            status: res.statusCode || 0,
+            error: body.slice(0, 180),
+            clientActive: false,
+            version: '',
+            dirHash: '',
+            pid: 0,
+          });
         }
       });
     });
-    req.on('error', () => resolve({ ok: false, clientActive: false, version: '' }));
+    req.on('error', () =>
+      resolve({ ok: false, status: 0, error: '', clientActive: false, version: '', dirHash: '', pid: 0 })
+    );
     req.on('timeout', () => {
       req.destroy();
-      resolve({ ok: false, clientActive: false, version: '' });
+      resolve({ ok: false, status: 0, error: 'timeout', clientActive: false, version: '', dirHash: '', pid: 0 });
     });
   });
-}
-
-async function checkHealth() {
-  const info = await getHealthInfo();
-  return info.ok;
 }
 
 function checkAuthenticatedStatus(token) {
@@ -2685,6 +2722,56 @@ function printRecentLogs() {
   console.log('------------------------------------------------');
 }
 
+function inspectPortOwnersWindows(port) {
+  if (process.platform !== 'win32') return [];
+  const psScript = [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    '$port = [int]$env:JARVIS_PORT_NUM',
+    '$pids = New-Object System.Collections.Generic.HashSet[int]',
+    'try {',
+    '  $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop',
+    '  foreach ($c in $conns) { if ($c.OwningProcess -gt 0) { [void]$pids.Add([int]$c.OwningProcess) } }',
+    '} catch {',
+    '  $lines = netstat -ano | Select-String -SimpleMatch (":" + $port + " ") | Select-String -SimpleMatch "LISTENING"',
+    '  foreach ($l in $lines) {',
+    '    $parts = ($l.ToString().Trim() -split " " | Where-Object { $_ -ne "" })',
+    '    $pidNum = 0',
+    '    if ($parts.Length -gt 0 -and [int]::TryParse($parts[$parts.Length - 1], [ref]$pidNum)) {',
+    '      if ($pidNum -gt 0) { [void]$pids.Add($pidNum) }',
+    '    }',
+    '  }',
+    '}',
+    '$out = @()',
+    'foreach ($pidVal in $pids) {',
+    '  $proc = Get-CimInstance Win32_Process -Filter ("ProcessId = " + $pidVal)',
+    '  $out += [PSCustomObject]@{',
+    '    pid = $pidVal',
+    '    name = if ($proc -and $proc.Name) { $proc.Name } else { "desconhecido" }',
+    '    executablePath = if ($proc -and $proc.ExecutablePath) { $proc.ExecutablePath } else { "" }',
+    '    commandLine = if ($proc -and $proc.CommandLine) { $proc.CommandLine } else { "" }',
+    '  }',
+    '}',
+    '$out | ConvertTo-Json -Compress',
+  ].join('\\n');
+
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  try {
+    const raw = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, JARVIS_PORT_NUM: String(port) },
+      }
+    ).trim();
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return [];
+  }
+}
+
 function killOldProcessesOnWindows() {
   if (process.platform !== 'win32') return;
   try { fs.writeFileSync(STOP_FLAG, String(Date.now())); } catch {}
@@ -2694,20 +2781,21 @@ function killOldProcessesOnWindows() {
     '$selfPid = [int]$env:JARVIS_SELF_PID',
     '$parentPid = [int]$env:JARVIS_PARENT_PID',
     '$port = [int]$env:JARVIS_PORT_NUM',
+    '$targetPids = New-Object System.Collections.Generic.HashSet[int]',
     '$procs = Get-CimInstance Win32_Process | Where-Object {',
-    "  ($_.ProcessId -ne $selfPid) -and ($_.ProcessId -ne $parentPid) -and",
-    "  ($_.Name -eq 'node.exe' -or $_.Name -eq 'powershell.exe') -and",
+    '  ($_.ProcessId -ne $selfPid) -and ($_.ProcessId -ne $parentPid) -and',
+    "  ($_.Name -eq 'node.exe' -or $_.Name -eq 'powershell.exe' -or $_.Name -eq 'wscript.exe') -and",
     '  $_.CommandLine -and (',
     '    $_.CommandLine.ToLower().Contains($dir) -or',
-    "    $_.CommandLine -match 'agent-watchdog\\.mjs|agent\\.mjs|windows-voice-daemon\\.ps1'",
+    "    $_.CommandLine -match 'agent-watchdog\\.mjs|agent\\.mjs|windows-voice-daemon\\.ps1|iniciar-oculto\\.vbs'",
     '  )',
     '}',
-    'foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }',
+    'foreach ($p in $procs) { [void]$targetPids.Add([int]$p.ProcessId) }',
     'try {',
     '  $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop',
     '  foreach ($c in $conns) {',
     '    if ($c.OwningProcess -gt 0 -and $c.OwningProcess -ne $selfPid -and $c.OwningProcess -ne $parentPid) {',
-    '      Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue',
+    '      [void]$targetPids.Add([int]$c.OwningProcess)',
     '    }',
     '  }',
     '} catch {',
@@ -2717,10 +2805,14 @@ function killOldProcessesOnWindows() {
     '    $pidNum = 0',
     '    if ($parts.Length -gt 0 -and [int]::TryParse($parts[$parts.Length - 1], [ref]$pidNum)) {',
     '      if ($pidNum -gt 0 -and $pidNum -ne $selfPid -and $pidNum -ne $parentPid) {',
-    '        Stop-Process -Id $pidNum -Force -ErrorAction SilentlyContinue',
+    '        [void]$targetPids.Add($pidNum)',
     '      }',
     '    }',
     '  }',
+    '}',
+    'foreach ($tpid in $targetPids) {',
+    '  Stop-Process -Id $tpid -Force -ErrorAction SilentlyContinue',
+    '  & taskkill.exe /F /PID $tpid /T 2>$null | Out-Null',
     '}',
   ].join('\\n');
 
@@ -2741,6 +2833,35 @@ function killOldProcessesOnWindows() {
       }
     );
   } catch {}
+}
+
+function tryElevatedCleanupWindows(owners) {
+  if (process.platform !== 'win32' || owners.length === 0) return false;
+  const pidList = owners
+    .map((o) => Number(o.pid || 0))
+    .filter((n) => Number.isInteger(n) && n > 0 && n !== process.pid && n !== (process.ppid || 0));
+  if (pidList.length === 0) return false;
+
+  const killCmds = pidList.map((id) => 'taskkill /F /PID ' + id + ' /T').join(' & ');
+  const fullCmd = '/c schtasks /End /TN "JarvisLocalAgent" >nul 2>&1 & ' + killCmds;
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    'Start-Process -FilePath "cmd.exe" -ArgumentList $env:JARVIS_ELEVATED_ARGS -Verb RunAs -Wait -WindowStyle Hidden',
+  ].join('\\n');
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  try {
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      {
+        stdio: 'ignore',
+        env: { ...process.env, JARVIS_ELEVATED_ARGS: fullCmd },
+      }
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function openUrlInDefaultBrowser(targetUrl) {
@@ -2764,14 +2885,45 @@ function openUrlInDefaultBrowser(targetUrl) {
 
 async function main() {
   console.log('==================================================================');
-  console.log('  JARVIS v5.6 - CONEXAO MULTI-CONTA E DIAGNOSTICO EM TEMPO REAL');
+  console.log('  JARVIS v5.6.1 - CONEXAO MULTI-CONTA E DIAGNOSTICO EM TEMPO REAL');
   console.log('==================================================================');
   console.log('[1/4] Encerrando processos antigos/travados e liberando porta ' + PORT + '...');
   killOldProcessesOnWindows();
   for (let i = 0; i < 12; i++) {
-    if (!(await checkHealth())) break;
+    if (!(await isTcpPortListening(PORT))) break;
     await sleep(250);
   }
+
+  if (await isTcpPortListening(PORT)) {
+    const owners = inspectPortOwnersWindows(PORT);
+    console.warn('');
+    console.warn('[AVISO] Um processo antigo ainda esta segurando a porta ' + PORT + ' (possivelmente rodando como Administrador):');
+    for (const o of owners) {
+      console.warn('  - PID ' + o.pid + ' (' + o.name + '): ' + (o.commandLine || o.executablePath || 'sem detalhes'));
+    }
+    console.warn('Solicitando permissao do Windows para encerrar o processo antigo...');
+    if (tryElevatedCleanupWindows(owners)) {
+      for (let i = 0; i < 12; i++) {
+        if (!(await isTcpPortListening(PORT))) break;
+        await sleep(250);
+      }
+    }
+  }
+
+  if (await isTcpPortListening(PORT)) {
+    const ownersAfter = inspectPortOwnersWindows(PORT);
+    console.error('');
+    console.error('[ERRO CRITICO] A porta ' + PORT + ' CONTINUA ocupada por um processo antigo que nao foi encerrado!');
+    for (const o of ownersAfter) {
+      console.error('  - PID ' + o.pid + ' (' + o.name + '): ' + (o.commandLine || o.executablePath || 'sem detalhes'));
+    }
+    console.error('');
+    console.error('COMO RESOLVER EM 5 SEGUNDOS:');
+    console.error('  Clique com o botao direito em Conectar-Jarvis.bat -> "Executar como Administrador"');
+    console.error('  para encerrar o agente antigo de versao anterior e liberar a porta ' + PORT + '.');
+    process.exit(1);
+  }
+
   try { fs.rmSync(STOP_FLAG, { force: true }); } catch {}
 
   console.log('[2/4] Validando token, config, Chrome Bridge e atalho na Area de Trabalho...');
@@ -2794,11 +2946,11 @@ async function main() {
     fs.writeFileSync(path.join(__dirname, '.jarvis-pair-window'), String(Date.now() + 15 * 60 * 1000), 'utf8');
   } catch {}
 
-  console.log('[3/4] Iniciando Agente Local na porta ' + PORT + ' e aguardando resposta...');
+  console.log('[3/4] Iniciando Agente Local v5.6.1 na porta ' + PORT + ' e validando resposta...');
   try {
     fs.writeFileSync(
       LOG_PATH,
-      '[' + new Date().toISOString() + '] === Novo boot via Conectar-Jarvis v5.6 ===\\n',
+      '[' + new Date().toISOString() + '] === Novo boot via Conectar-Jarvis v5.6.1 ===\\n',
       'utf8'
     );
   } catch {}
@@ -2815,10 +2967,17 @@ async function main() {
   });
   child.unref();
 
-  let healthy = false;
+  let healthInfo = null;
   for (let attempt = 0; attempt < 60; attempt++) {
-    if (await checkHealth()) {
-      healthy = true;
+    const info = await getHealthInfo();
+    if (info.status === 401) {
+      console.error('');
+      console.error('[ERRO CRITICO] /health retornou HTTP 401 (' + (info.error || 'Token invalido') + ').');
+      console.error('Uma versao ANTIGA do agente ainda assumiu a porta ' + PORT + '. Execute Conectar-Jarvis.bat como Administrador.');
+      process.exit(1);
+    }
+    if (info.ok) {
+      healthInfo = info;
       break;
     }
     if (earlyExitCode !== null && attempt > 4) {
@@ -2827,7 +2986,7 @@ async function main() {
     await sleep(250);
   }
 
-  if (!healthy) {
+  if (!healthInfo) {
     console.error('');
     console.error('[ERRO CRITICO] O Agente Local NAO respondeu em http://127.0.0.1:' + PORT + '/health.');
     if (earlyExitCode !== null) {
@@ -2836,7 +2995,14 @@ async function main() {
     console.error('');
     printRecentLogs();
     console.error('');
-    console.error('DICA: Verifique se outro programa bloqueia a porta ' + PORT + ' ou rode iniciar-jarvis-agente.bat para ver a saida ao vivo.');
+    console.error('DICA: Rode iniciar-jarvis-agente.bat para ver a saida ao vivo.');
+    process.exit(1);
+  }
+
+  if (healthInfo.dirHash && healthInfo.dirHash !== EXPECTED_DIR_HASH) {
+    console.error('');
+    console.error('[ERRO CRITICO] A porta ' + PORT + ' foi respondida por um agente de OUTRA PASTA (dirHash ' + healthInfo.dirHash + ' != ' + EXPECTED_DIR_HASH + ').');
+    console.error('Rode Conectar-Jarvis.bat como Administrador para encerrar o agente duplicado.');
     process.exit(1);
   }
 
@@ -2851,7 +3017,7 @@ async function main() {
 
   const pairUrl = cockpitUrl;
 
-  console.log('[4/4] Agente ONLINE em http://127.0.0.1:' + PORT + ' (pareamento multi-conta pronto)!');
+  console.log('[4/4] Agente v5.6.1 ONLINE em http://127.0.0.1:' + PORT + ' (PID ' + (healthInfo.pid || '?') + ')!');
   console.log('      Painel AI Studio: ' + pairUrl);
   if (!noOpenBrowser) {
     let connectedOpenTab = false;
@@ -2887,7 +3053,7 @@ main().catch((err) => {
 
 function buildConnectJarvisBat(): string {
   return `@echo off
-title Jarvis v5.6 - Conectar Agente Local
+title Jarvis v5.6.1 - Conectar Agente Local
 cd /d "%~dp0"
 
 set "NODE_EXE="
@@ -2903,7 +3069,7 @@ if "%NODE_EXE%"=="" goto :no_node
 if errorlevel 1 goto :failed
 
 echo.
-echo [OK] Agente ativo em segundo plano na porta 8765 e pareamento pronto!
+echo [OK] Agente v5.6.1 ativo em segundo plano na porta 8765 e pareamento pronto!
 echo Esta janela fechara em 4 segundos...
 timeout /t 4 >nul
 exit /b 0
