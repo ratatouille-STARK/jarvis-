@@ -174,7 +174,7 @@ export function McpHubView({
         tools = await discoverRemoteMcpToolsClient(srv.endpointOrCommand);
       } else {
         if (!agentConnected) {
-          throw new Error('Conecte o Agente Local v5.3 para testar plugins MCP locais (stdio).');
+          throw new Error('Conecte o Agente Local v6.0 para testar plugins MCP locais (stdio).');
         }
         tools = await discoverLocalMcpToolsClient(
           agentUrl,
@@ -550,7 +550,7 @@ export function McpHubView({
                 className="mt-1 w-full rounded-lg border border-white/[0.08] bg-[#131A29] px-3 py-2 text-xs text-slate-100 focus:border-amber-400/60 focus:outline-none"
               >
                 <option value="remote_http">Remoto na Nuvem (HTTPS)</option>
-                <option value="local_stdio">Local no PC (stdio via Agente v5.3)</option>
+                <option value="local_stdio">Local no PC (stdio via Agente v6.0)</option>
               </select>
             </div>
 

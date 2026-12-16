@@ -10,9 +10,11 @@ import {
   StartSensitivity,
 } from '@google/genai';
 import {
-  getGeminiClient,
   getLiveGeminiClient,
+  getOptionalGeminiClient,
   invokeDistinctReviewer,
+  raceOpenModelsParallel,
+  resolveExternalBench,
   routeCognitiveChat,
 } from './cloudRouter.ts';
 import type {
@@ -126,7 +128,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
             sendSafe({
               type: 'error',
               error:
-                'Chave Gemini não configurada no servidor (verificado GEMINI_API_KEY, API_KEY, .env e config local). Defina GEMINI_API_KEY ou API_KEY nas variáveis do projeto.',
+                'Voz ao vivo Gemini indisponível: defina GEMINI_API_KEY ou API_KEY no ambiente para ativar a chamada de áudio. O chat em texto continua operando normalmente.',
             });
             return;
           }
@@ -304,7 +306,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
                             if (allowedKind === 'music_composition') {
                               updateProgress(25, 'Compondo letra completa, métrica e arranjo musical...');
                               const mus = await generateMusicCompositionDeliverable({
-                                geminiClient: getGeminiClient(),
+                                geminiClient: getOptionalGeminiClient(),
                                 prompt: jobPrompt,
                                 crossReviewEnabled: latestCrossReview,
                                 invokeDistinctReviewer,
@@ -420,17 +422,34 @@ export function registerLiveVoiceWs(server: http.Server): void {
                         }
                       } else if (fc.name === 'analyze_hype_radar') {
                         try {
-                          const ai = getGeminiClient();
-                          const hypeResp = await ai.models.generateContent({
-                            model: 'gemini-3.5-flash-lite',
-                            contents: `Resuma tendências em alta vs. saturadas em ${String(args.region || 'Brasil e Global')} para "${String(args.topic || '')}".`,
-                            config: { tools: [{ googleSearch: {} }] },
-                          });
-                          responses.push({
-                            id: fc.id,
-                            name: fc.name,
-                            response: { ok: true, summary: (hypeResp.text || '').slice(0, 2200) },
-                          });
+                          const ai = getOptionalGeminiClient();
+                          const hypePrompt = `Resuma tendências em alta vs. saturadas em ${String(args.region || 'Brasil e Global')} para "${String(args.topic || '')}".`;
+                          if (ai) {
+                            const hypeResp = await ai.models.generateContent({
+                              model: 'gemini-3.5-flash-lite',
+                              contents: hypePrompt,
+                              config: { tools: [{ googleSearch: {} }] },
+                            });
+                            responses.push({
+                              id: fc.id,
+                              name: fc.name,
+                              response: { ok: true, summary: (hypeResp.text || '').slice(0, 2200) },
+                            });
+                          } else {
+                            const bench = await resolveExternalBench({ domain: 'research_legal' });
+                            const openRes = await raceOpenModelsParallel({
+                              candidates: bench,
+                              systemInstruction: 'Analise tendências de mercado e conteúdo de forma objetiva em pt-BR.',
+                              messages: [{ role: 'user', text: hypePrompt }],
+                            });
+                            responses.push({
+                              id: fc.id,
+                              name: fc.name,
+                              response: openRes?.text
+                                ? { ok: true, summary: openRes.text.slice(0, 2200) }
+                                : { ok: false, error: 'Radar de Hype indisponível sem chave de busca ativa.' },
+                            });
+                          }
                         } catch {
                           responses.push({
                             id: fc.id,
@@ -461,7 +480,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
                       } else if (fc.name === 'search_best_product_deal') {
                         try {
                           const dealRes = await searchBestProductDeals({
-                            geminiClient: getGeminiClient(),
+                            geminiClient: getOptionalGeminiClient(),
                             query: String(args.query || ''),
                             locationHint: String(args.locationHint || 'Campo Maior - PI'),
                           });

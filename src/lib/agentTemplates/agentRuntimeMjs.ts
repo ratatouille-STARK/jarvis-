@@ -1849,7 +1849,14 @@ async function main() {
       return;
     }
 
-    const urlObj = new URL(req.url || '/', \`http://127.0.0.1:\${activePort}\`);
+    let urlObj;
+    try {
+      urlObj = new URL(req.url || '/', \`http://127.0.0.1:\${activePort}\`);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'URL invalida.' }));
+      return;
+    }
 
     if (req.method === 'GET' && urlObj.pathname === '/health') {
       const clientActive = Date.now() - Math.max(lastClientPollAt, lastPairClaimAt) < 12000;

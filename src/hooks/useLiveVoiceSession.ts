@@ -620,8 +620,10 @@ export function useLiveVoiceSession({
           }
 
           if (msg.type === 'error') {
-            setUiNotice(msg.error || 'Erro na chamada de voz ao vivo.');
-            stopLiveVoice(false);
+            const errText = msg.error || 'Erro na chamada de voz ao vivo.';
+            const isConfigError = /não configurada|indisponível: defina GEMINI_API_KEY|API_KEY/i.test(errText);
+            setUiNotice(errText);
+            stopLiveVoice(isConfigError);
             return;
           }
 

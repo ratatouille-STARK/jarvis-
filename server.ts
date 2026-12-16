@@ -15,12 +15,14 @@ import {
   distillSkillFromMission,
   embedText,
   getCloudProvidersStatus,
-  getGeminiClient,
+  getOptionalGeminiClient,
   invokeDistinctReviewer,
   isGeminiConfigured,
   isQuotaError,
   planOrFixMissionStep,
   QuotaExhaustedBenchError,
+  raceOpenModelsParallel,
+  resolveExternalBench,
   routeCognitiveChat,
   runIdleBenchmarkProbe,
 } from './src/server/cloudRouter.ts';
@@ -205,7 +207,7 @@ app.post('/api/jarvis/analyze-video', async (req, res) => {
       res.status(400).json({ error: 'Envie os keyframes extraídos do vídeo para análise.' });
       return;
     }
-    const ai = getGeminiClient();
+    const ai = getOptionalGeminiClient();
     const analyzed = await analyzeVideoMultimodal({
       geminiClient: ai,
       frames: body.frames,
@@ -350,10 +352,11 @@ app.post('/api/jarvis/evolution/integrate', async (req, res) => {
     let validatedScript = `// Origem: ${p.repoUrl || p.repoFullName || 'GitHub'}\n// Capacidade: ${p.whatItDoes || ''}\n// Aplicação Jarvis: ${p.howItImprovesJarvis || ''}`.slice(0, 5800);
 
     try {
-      const ai = getGeminiClient();
-      const resp = await ai.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
-        contents: `Destile em português técnico direto uma Skill operacional reutilizável para o Jarvis a partir desta evolução aprovada:
+      const ai = getOptionalGeminiClient();
+      if (ai) {
+        const resp = await ai.models.generateContent({
+          model: 'gemini-3.5-flash-lite',
+          contents: `Destile em português técnico direto uma Skill operacional reutilizável para o Jarvis a partir desta evolução aprovada:
 Título: ${p.title}
 Repositório: ${p.repoFullName} (${p.repoUrl})
 O que faz: ${p.whatItDoes}
@@ -364,27 +367,52 @@ Retorne JSON com:
 - skillTitle (até 110 chars)
 - skillSummary (até 480 chars explicando QUANDO e COMO o Jarvis deve aplicar isso)
 - playbookOrSnippet (até 2500 chars com fluxo operacional, checklist ou comando padrão pronto para reuso).`,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              skillTitle: { type: Type.STRING },
-              skillSummary: { type: Type.STRING },
-              playbookOrSnippet: { type: Type.STRING },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                skillTitle: { type: Type.STRING },
+                skillSummary: { type: Type.STRING },
+                playbookOrSnippet: { type: Type.STRING },
+              },
+              required: ['skillTitle', 'skillSummary', 'playbookOrSnippet'],
             },
-            required: ['skillTitle', 'skillSummary', 'playbookOrSnippet'],
           },
-        },
-      });
-      const parsed = JSON.parse((resp.text || '{}').trim()) as {
-        skillTitle?: string;
-        skillSummary?: string;
-        playbookOrSnippet?: string;
-      };
-      if (parsed.skillTitle) skillTitle = parsed.skillTitle.slice(0, 118);
-      if (parsed.skillSummary) skillSummary = parsed.skillSummary.slice(0, 580);
-      if (parsed.playbookOrSnippet) validatedScript = parsed.playbookOrSnippet.slice(0, 5800);
+        });
+        const parsed = JSON.parse((resp.text || '{}').trim()) as {
+          skillTitle?: string;
+          skillSummary?: string;
+          playbookOrSnippet?: string;
+        };
+        if (parsed.skillTitle) skillTitle = parsed.skillTitle.slice(0, 118);
+        if (parsed.skillSummary) skillSummary = parsed.skillSummary.slice(0, 580);
+        if (parsed.playbookOrSnippet) validatedScript = parsed.playbookOrSnippet.slice(0, 5800);
+      } else {
+        const bench = await resolveExternalBench({ domain: 'code_git' });
+        const openWinner = await raceOpenModelsParallel({
+          candidates: bench,
+          systemInstruction: 'Destile uma Skill JSON com skillTitle, skillSummary e playbookOrSnippet em pt-BR.',
+          messages: [
+            {
+              role: 'user',
+              text: `Evolução: ${p.title} (${p.repoFullName}). O que faz: ${p.whatItDoes}. Como melhora: ${p.howItImprovesJarvis}.`,
+            },
+          ],
+          jsonMode: true,
+        });
+        if (openWinner?.text) {
+          const match = openWinner.text.match(/\{[\s\S]*\}/);
+          const parsed = JSON.parse(match ? match[0] : openWinner.text) as {
+            skillTitle?: string;
+            skillSummary?: string;
+            playbookOrSnippet?: string;
+          };
+          if (parsed.skillTitle) skillTitle = parsed.skillTitle.slice(0, 118);
+          if (parsed.skillSummary) skillSummary = parsed.skillSummary.slice(0, 580);
+          if (parsed.playbookOrSnippet) validatedScript = parsed.playbookOrSnippet.slice(0, 5800);
+        }
+      }
     } catch {
       // Usa fallback determinístico já preparado
     }
@@ -420,7 +448,7 @@ app.post('/api/jarvis/shopping/search', async (req, res) => {
       return;
     }
     const result = await searchBestProductDeals({
-      geminiClient: getGeminiClient(),
+      geminiClient: getOptionalGeminiClient(),
       query: body.query,
       locationHint: body.locationHint || 'Campo Maior - PI',
     });
@@ -645,7 +673,7 @@ app.post('/api/jarvis/chat', async (req, res) => {
           if (jobKind === 'music_composition') {
             updateProgress(25, 'Estruturando versos, refrão, BPM e prompt de áudio...');
             const musicRes = await generateMusicCompositionDeliverable({
-              geminiClient: getGeminiClient(),
+              geminiClient: getOptionalGeminiClient(),
               prompt: latestReply,
               crossReviewEnabled,
               referenceContext: body.referenceContext,
@@ -767,7 +795,7 @@ app.post('/api/jarvis/chat', async (req, res) => {
         if (fc.name === 'search_best_product_deal' && args.query) {
           try {
             const dealRes = await searchBestProductDeals({
-              geminiClient: getGeminiClient(),
+              geminiClient: getOptionalGeminiClient(),
               query: String(args.query),
               locationHint: String(args.locationHint || 'Campo Maior - PI'),
             });
@@ -812,19 +840,32 @@ app.post('/api/jarvis/chat', async (req, res) => {
           }
         } else if (fc.name === 'analyze_hype_radar' && args.topic) {
           try {
-            const ai = getGeminiClient();
+            const ai = getOptionalGeminiClient();
             const topic = String(args.topic);
             const region = String(args.region || 'Brasil e Global');
-            const hypeResp = await ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: `Mapeie o Radar de Hype atual em ${region} para: "${topic}". Separe objetivamente: 1) O que está em ascensão real agora, 2) O que já saturou e deve ser evitado, 3) Ângulos diferenciais práticos.`,
-              config: {
-                tools: [{ googleSearch: {} }],
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              },
-            });
-            if (hypeResp.text) {
-              extraServerNotes.push(`=== RADAR DE HYPE (${topic}) ===\n${hypeResp.text.trim()}`);
+            const hypePrompt = `Mapeie o Radar de Hype atual em ${region} para: "${topic}". Separe objetivamente: 1) O que está em ascensão real agora, 2) O que já saturou e deve ser evitado, 3) Ângulos diferenciais práticos.`;
+            if (ai) {
+              const hypeResp = await ai.models.generateContent({
+                model: 'gemini-4-hydrogen',
+                contents: hypePrompt,
+                config: {
+                  tools: [{ googleSearch: {} }],
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                },
+              });
+              if (hypeResp.text) {
+                extraServerNotes.push(`=== RADAR DE HYPE (${topic}) ===\n${hypeResp.text.trim()}`);
+              }
+            } else {
+              const bench = await resolveExternalBench({ domain: 'research_legal' });
+              const openHype = await raceOpenModelsParallel({
+                candidates: bench,
+                systemInstruction: 'Analise tendências de conteúdo e mercado em português brasileiro direto.',
+                messages: [{ role: 'user', text: hypePrompt }],
+              });
+              if (openHype?.text) {
+                extraServerNotes.push(`=== RADAR DE HYPE (${topic}) ===\n${openHype.text.trim()}`);
+              }
             }
           } catch {
             // Segue mesmo se busca radar falhar
@@ -1035,7 +1076,7 @@ app.post('/api/jarvis/jobs/dispatch', async (req, res) => {
         if (kind === 'music_composition') {
           updateProgress(25, 'Compondo letra completa, métrica e arranjo musical...');
           const musicRes = await generateMusicCompositionDeliverable({
-            geminiClient: getGeminiClient(),
+            geminiClient: getOptionalGeminiClient(),
             prompt,
             crossReviewEnabled,
             referenceContext: body.referenceContext,
@@ -1174,30 +1215,47 @@ async function buildDailyBriefingPayload(systemTelemetry?: Record<string, unknow
   const sources: Array<{ title: string; uri: string }> = [];
 
   try {
-    const ai = getGeminiClient();
+    const ai = getOptionalGeminiClient();
     const todayStr = new Date().toLocaleDateString('pt-BR');
-    const resp = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: `Monte um Briefing Diário objetivo para ${todayStr} em português brasileiro com exatamente estas 3 seções curtas e práticas (sem clichês robóticos):
+    const briefingPrompt = `Monte um Briefing Diário objetivo para ${todayStr} em português brasileiro com exatamente estas 3 seções curtas e práticas (sem clichês robóticos):
 1. Principais notícias do dia (Brasil, mundo e tecnologia/IA)
 2. Investimentos e oportunidades de negócio reais em destaque
 3. Nichos e formatos virais em ascensão (vídeo curto, apps e conteúdo)
 
-NÃO invente dados de hardware; seja conciso e direto ao ponto.`,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
-    webSummary = sanitizeCleanDeliverableText(resp.text || '');
-    const groundMeta = resp.candidates?.[0]?.groundingMetadata as
-      | { groundingChunks?: Array<{ web?: { title?: string; uri?: string } }> }
-      | undefined;
-    for (const ch of groundMeta?.groundingChunks || []) {
-      if (ch.web?.uri) {
-        sources.push({
-          title: ch.web.title || ch.web.uri,
-          uri: ch.web.uri,
-        });
+NÃO invente dados de hardware; seja conciso e direto ao ponto.`;
+
+    if (ai) {
+      const resp = await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: briefingPrompt,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
+      });
+      webSummary = sanitizeCleanDeliverableText(resp.text || '');
+      const groundMeta = resp.candidates?.[0]?.groundingMetadata as
+        | { groundingChunks?: Array<{ web?: { title?: string; uri?: string } }> }
+        | undefined;
+      for (const ch of groundMeta?.groundingChunks || []) {
+        if (ch.web?.uri) {
+          sources.push({
+            title: ch.web.title || ch.web.uri,
+            uri: ch.web.uri,
+          });
+        }
+      }
+    } else {
+      const bench = await resolveExternalBench({ domain: 'research_legal' });
+      const openBriefing = await raceOpenModelsParallel({
+        candidates: bench,
+        systemInstruction: 'Você é o Jarvis resumindo um Briefing Diário conciso em pt-BR.',
+        messages: [{ role: 'user', text: briefingPrompt }],
+      });
+      if (openBriefing?.text) {
+        webSummary = sanitizeCleanDeliverableText(openBriefing.text);
+      } else {
+        webSummary =
+          '1. Principais notícias: busca web em tempo real aguardando GEMINI_API_KEY (ou chave gratuita OpenRouter/Groq).\n2. Investimentos & oportunidades: foque em ativos de caixa líquido e micro-SaaS B2B enxutos.\n3. Nichos virais: tutoriais práticos de automação e bastidores reais seguem em alta.';
       }
     }
   } catch {
@@ -1264,7 +1322,6 @@ app.post('/api/jarvis/feedback', async (req, res) => {
       return;
     }
 
-    const ai = getGeminiClient();
     const prompt =
       body.decision === 'denied'
         ? `O usuário NEGOU a execução da ação "${body.actionTitle}". Confirme em 1 frase curta e natural em português que nada foi alterado.`
@@ -1272,16 +1329,36 @@ app.post('/api/jarvis/feedback', async (req, res) => {
           ? `A ação "${body.actionTitle}" falhou com a mensagem: "${String(body.output || 'Erro desconhecido').slice(0, 1000)}". Explique de forma fluida e curta em português o que ocorreu.`
           : `A ação "${body.actionTitle}" foi AUTORIZADA e concluída. Resultado:\n${String(body.output || 'Concluído').slice(0, 3000)}\n\nResuma de forma natural e refinada em português.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'Você é o Jarvis respondendo em português brasileiro de forma fluida, natural e objetiva.',
-      },
-    });
+    const deterministicFallback =
+      body.decision === 'denied'
+        ? `Confirmado — a ação "${body.actionTitle}" foi negada e nada foi alterado.`
+        : body.decision === 'failed'
+          ? `A ação "${body.actionTitle}" falhou: ${String(body.output || 'erro na execução').slice(0, 240)}`
+          : `Ação "${body.actionTitle}" concluída.${body.output ? ` ${String(body.output).slice(0, 240)}` : ''}`;
 
-    res.json({ reply: (response.text ?? 'Operação registrada.').trim() });
+    const ai = getOptionalGeminiClient();
+    if (ai) {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'Você é o Jarvis respondendo em português brasileiro de forma fluida, natural e objetiva.',
+        },
+      });
+      res.json({ reply: (response.text ?? deterministicFallback).trim() });
+      return;
+    }
+
+    const bench = await resolveExternalBench({ domain: 'quick_general' });
+    const openWinner = await raceOpenModelsParallel({
+      candidates: bench,
+      systemInstruction:
+        'Você é o Jarvis respondendo em português brasileiro de forma fluida, natural e objetiva.',
+      messages: [{ role: 'user', text: prompt }],
+      timeoutMs: 5500,
+    });
+    res.json({ reply: (openWinner?.text || deterministicFallback).trim() });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Erro ao resumir resultado.';
     if (isQuotaError(err)) {
@@ -1309,7 +1386,18 @@ app.post('/api/jarvis/vision-locate', async (req, res) => {
       return;
     }
 
-    const ai = getGeminiClient();
+    const ai = getOptionalGeminiClient();
+    if (!ai) {
+      res.json({
+        found: false,
+        missionCompleted: false,
+        x: 0,
+        y: 0,
+        elementLabel: '',
+        explanation: 'Configure GEMINI_API_KEY no servidor para usar visão multimodal de tela.',
+      });
+      return;
+    }
     const width = Number(body.screenWidth) || 1920;
     const height = Number(body.screenHeight) || 1080;
     const stepHint =
@@ -1553,7 +1641,7 @@ async function startServer() {
   registerLiveVoiceWs(server);
 
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
+    const vitePromise = createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
@@ -1562,7 +1650,17 @@ async function startServer() {
       },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    vitePromise.catch((err) => {
+      console.error('Erro ao inicializar Vite dev middleware:', err);
+    });
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));

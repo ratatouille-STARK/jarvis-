@@ -94,6 +94,7 @@ export function useLocalAgentBridge({
   const outdatedAgentWarnedRef = useRef<boolean>(false);
   const dadosLoadedForSessionRef = useRef<string | null>(null);
   const lastHandledWakeIdRef = useRef('');
+  const checkInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     try {
@@ -139,7 +140,7 @@ export function useLocalAgentBridge({
         pendingHashWakeRef.current = true;
       }
       if (pairTok && pairTok.trim().length >= 16) {
-        setUiNotice('Token recebido do launcher — validando conexão real em 127.0.0.1:8765...');
+        setUiNotice(`Token recebido do launcher — validando conexão real em ${pairUrl || '127.0.0.1:8765'}...`);
       }
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     };
@@ -151,33 +152,43 @@ export function useLocalAgentBridge({
 
   const handleTestAgentConnection = useCallback(
     async (silent = false) => {
-      let currentUrl = agentUrl;
-      let activeToken = agentToken.trim();
-      let pairedJustNow = false;
-      const preferredCockpit = isValidAiStudioAppUrl(aiStudioAppUrl)
-        ? aiStudioAppUrl.trim().split('#')[0]
-        : undefined;
+      if (checkInFlightRef.current && silent) return;
+      checkInFlightRef.current = true;
+      if (!silent) {
+        setCheckingAgent(true);
+        setUiNotice(null);
+      }
+      try {
+        let currentUrl = agentUrl;
+        let activeToken = agentToken.trim();
+        let pairedJustNow = false;
+        const preferredCockpit = isValidAiStudioAppUrl(aiStudioAppUrl)
+          ? aiStudioAppUrl.trim().split('#')[0]
+          : undefined;
 
-      if (!activeToken) {
-        const claimed = await claimLocalAgentPair(currentUrl, preferredCockpit);
-        if (claimed.ok && claimed.token) {
-          activeToken = claimed.token;
-          pairedJustNow = true;
-          setAgentToken(activeToken);
-          if (claimed.url && isSafeLocalAgentUrl(claimed.url) && claimed.url !== currentUrl) {
-            currentUrl = claimed.url;
-            setAgentUrl(currentUrl);
-          }
-          try {
-            localStorage.setItem(STORAGE_KEYS.agentToken, activeToken);
-            localStorage.setItem(STORAGE_KEYS.agentUrl, currentUrl);
-          } catch {
-            // Ignora
-          }
-        } else {
-          const discovered = await discoverLocalAgentUrl(currentUrl);
-          const probeStatus = await checkLocalAgentStatus(discovered?.url || currentUrl, '', false);
-          if (!silent || discovered?.health.status === 401) {
+        if (!activeToken) {
+          const claimed = await claimLocalAgentPair(currentUrl, preferredCockpit);
+          if (claimed.ok && claimed.token) {
+            activeToken = claimed.token;
+            pairedJustNow = true;
+            setAgentToken(activeToken);
+            if (claimed.url && isSafeLocalAgentUrl(claimed.url) && claimed.url !== currentUrl) {
+              currentUrl = claimed.url;
+              setAgentUrl(currentUrl);
+            }
+            try {
+              localStorage.setItem(STORAGE_KEYS.agentToken, activeToken);
+              localStorage.setItem(STORAGE_KEYS.agentUrl, currentUrl);
+            } catch {
+              // Ignora
+            }
+          } else {
+            const discovered = await discoverLocalAgentUrl(currentUrl);
+            const resolvedDiscoveryUrl = discovered?.url || currentUrl;
+            if (discovered?.url && isSafeLocalAgentUrl(discovered.url) && discovered.url !== currentUrl) {
+              setAgentUrl(discovered.url);
+            }
+            const probeStatus = await checkLocalAgentStatus(resolvedDiscoveryUrl, '', false);
             const diagError =
               discovered?.health.status === 401
                 ? 'Uma versão ANTIGA do agente ainda está travada na porta (até /health retornou HTTP 401). Baixe o ZIP v6.0.0 e execute Conectar-Jarvis.bat para encerrar o processo antigo.'
@@ -189,15 +200,10 @@ export function useLocalAgentBridge({
               connected: false,
               error: diagError,
             });
+            return;
           }
-          return;
         }
-      }
-      if (!silent) {
-        setCheckingAgent(true);
-        setUiNotice(null);
-      }
-      try {
+
         let status = await checkLocalAgentStatus(currentUrl, activeToken, !silent);
         if (
           !status.connected &&
@@ -288,6 +294,7 @@ export function useLocalAgentBridge({
           }
         }
       } finally {
+        checkInFlightRef.current = false;
         if (!silent) setCheckingAgent(false);
       }
     },

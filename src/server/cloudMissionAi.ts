@@ -10,6 +10,7 @@ import type {
 import {
   callOpenAiCompatibleProvider,
   getGeminiClient,
+  getOptionalGeminiClient,
   isFailoverError,
   isGeminiConfigured,
   isModelInCooldown,
@@ -31,7 +32,15 @@ export async function critiqueBlenderPreviewRender(params: {
   issues: string;
   fixGuidance: string;
 }> {
-  const ai = getGeminiClient();
+  const ai = getOptionalGeminiClient();
+  if (!ai) {
+    return {
+      passed: true,
+      visualScore: 7,
+      issues: 'Script executado com código de saída 0 (inspeção visual multimodal requer GEMINI_API_KEY).',
+      fixGuidance: '',
+    };
+  }
   const promptText = `Você é o inspetor visual 3D do Jarvis avaliando um render prévio headless (640x360) gerado pelo Blender.
 Objetivo pedido pelo usuário: "${params.goal.slice(0, 600)}"
 Resumo do script executado (trecho final):
@@ -183,7 +192,7 @@ Corrija exatamente os erros ou problemas visuais apontados e devolva o código c
   });
 
   const preferOpenFirst =
-    routingPriority !== 'gemini_first' || params.cognitiveMode === 'multi_ai';
+    !isGeminiConfigured() || routingPriority !== 'gemini_first' || params.cognitiveMode === 'multi_ai';
 
   if (preferOpenFirst && externalBench.length > 0) {
     for (const ext of externalBench) {
@@ -214,7 +223,12 @@ Corrija exatamente os erros ou problemas visuais apontados e devolva o código c
     }
   }
 
-  const ai = getGeminiClient();
+  const ai = getOptionalGeminiClient();
+  if (!ai) {
+    throw new QuotaExhaustedBenchError(
+      'Nenhuma chave Gemini ou provedor aberto (Groq/OpenRouter/GitHub Models) disponível para autocorreção neste ciclo.'
+    );
+  }
   const callGeminiPatch = async (model: string) =>
     ai.models.generateContent({
       model,

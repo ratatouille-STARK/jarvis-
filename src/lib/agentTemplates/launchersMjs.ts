@@ -85,36 +85,72 @@ fs.writeFileSync(
     ';\\n'
 );
 
+function toVbsLiteral(val) {
+  return '"' + String(val || '').replace(/"/g, '""') + '"';
+}
+
 // Garante iniciar-oculto.vbs com o caminho exato do Node.js usado neste PC
 if (process.platform === 'win32') {
+  const hiddenVbsPath = path.join(__dirname, 'iniciar-oculto.vbs');
   const vbsContent = [
     'Set fso = CreateObject("Scripting.FileSystemObject")',
     'Set shell = CreateObject("WScript.Shell")',
     'baseDir = fso.GetParentFolderName(WScript.ScriptFullName)',
     'shell.CurrentDirectory = baseDir',
-    'nodeBin = ' + JSON.stringify('"' + process.execPath + '"'),
-    'If Not fso.FileExists(' + JSON.stringify(process.execPath) + ') Then nodeBin = "node"',
+    'nodeBin = ' + toVbsLiteral('"' + process.execPath + '"'),
+    'If Not fso.FileExists(' + toVbsLiteral(process.execPath) + ') Then nodeBin = "node"',
     'shell.Run nodeBin & " """ & baseDir & "\\\\agent-watchdog.mjs""", 0, False',
   ].join('\\r\\n') + '\\r\\n';
-  fs.writeFileSync(path.join(__dirname, 'iniciar-oculto.vbs'), vbsContent, 'utf8');
+  fs.writeFileSync(hiddenVbsPath, vbsContent, 'utf8');
 
   try {
     const promptFlagFile = path.join(__dirname, '.jarvis-autostart-prompted');
     let promptPref = '';
     try { promptPref = fs.readFileSync(promptFlagFile, 'utf8').trim().toLowerCase(); } catch {}
-    if (promptPref !== 'skipped') {
+    const shouldConfigureAutostart =
+      process.argv.includes('--autostart') ||
+      process.env.JARVIS_CONFIGURE_AUTOSTART === '1' ||
+      (promptPref === 'enabled' && process.env.JARVIS_CONFIGURE_AUTOSTART !== '0');
+
+    if (promptPref !== 'skipped' && shouldConfigureAutostart) {
       const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
       const startupDir = path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
       fs.mkdirSync(startupDir, { recursive: true });
       const startupWrapper = [
         'Set fso = CreateObject("Scripting.FileSystemObject")',
         'Set shell = CreateObject("WScript.Shell")',
-        'targetVbs = ' + JSON.stringify(path.join(__dirname, 'iniciar-oculto.vbs')),
+        'targetVbs = ' + toVbsLiteral(hiddenVbsPath),
         'If fso.FileExists(targetVbs) Then',
         '  shell.Run "wscript.exe """ & targetVbs & """", 0, False',
         'End If',
       ].join('\\r\\n') + '\\r\\n';
       fs.writeFileSync(path.join(startupDir, 'JarvisLocalAgent.vbs'), startupWrapper, 'utf8');
+
+      const regValue = 'wscript.exe "' + hiddenVbsPath + '"';
+      try {
+        execFileSync(
+          'reg.exe',
+          [
+            'add',
+            'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run',
+            '/v',
+            'JarvisLocalAgent',
+            '/t',
+            'REG_SZ',
+            '/d',
+            regValue,
+            '/f',
+          ],
+          { stdio: 'ignore' }
+        );
+      } catch {}
+      try {
+        execFileSync(
+          'schtasks.exe',
+          ['/Create', '/TN', 'JarvisLocalAgent', '/TR', regValue, '/SC', 'ONLOGON', '/F'],
+          { stdio: 'ignore' }
+        );
+      } catch {}
     }
   } catch {
     // Opcional se pasta Startup nao existir
@@ -281,7 +317,7 @@ function checkAuthenticatedStatus(port, token) {
 
 function checkCorsPreflight(port) {
   return new Promise((resolve) => {
-    const probeOrigin = 'https://ais-dev-probe.us-west2.run.app';
+    const probeOrigin = 'https://ais-dev-probe.us-east1.run.app';
     const req = http.request(
       'http://127.0.0.1:' + port + '/health',
       {

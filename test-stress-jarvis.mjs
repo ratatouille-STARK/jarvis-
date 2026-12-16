@@ -5,7 +5,14 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { buildLocalAgentPackageFiles } from './src/lib/agentPackage.ts';
-import { isGeminiConfigured, resolveGeminiApiKey } from './src/server/cloudRouter.ts';
+import {
+  getOptionalGeminiClient,
+  isGeminiConfigured,
+  resolveGeminiApiKey,
+  routeCognitiveChat,
+} from './src/server/cloudRouter.ts';
+import { searchBestProductDeals } from './src/server/shoppingEngine.ts';
+import { generateMusicCompositionDeliverable } from './src/server/studioEngine.ts';
 
 const TOTAL_ROUNDS = 5;
 
@@ -47,12 +54,14 @@ async function runSingleRound(roundIdx) {
   const basePort = 19700 + roundIdx * 20;
   const fallbackBasePort = basePort + 10;
   const dynamicOrigin = `https://ais-dev-stress-round-${roundIdx}.us-west2.run.app`;
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `jarvis-stress-r${roundIdx}-`));
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), `jarvis-stress-r${roundIdx}-`));
+  const tmpDir = path.join(tmpRoot, 'jarvis-pc-agent (16)');
+  await fs.mkdir(tmpDir, { recursive: true });
   const spawnedChildren = [];
   const serversToClose = [];
 
   try {
-    // 1. Extrair pacote v6.0.0 gerado e validar sintaxe de todos os arquivos
+    // 1. Extrair pacote v6.0.0 dentro de pasta com espacos e parenteses e validar sintaxe
     const pkgFiles = buildLocalAgentPackageFiles(dynamicOrigin);
     for (const [relPath, content] of Object.entries(pkgFiles)) {
       const destPath = path.join(tmpDir, relPath);
@@ -66,14 +75,32 @@ async function runSingleRound(roundIdx) {
       'setup-jarvis.mjs',
       'connect-jarvis.mjs',
       'pair-browser.mjs',
+      'chrome-extension/background.js',
+      'chrome-extension/bridge-config.js',
+      'chrome-extension/cockpit-relay.js',
+      'chrome-extension/content.js',
     ]) {
       execFileSync(process.execPath, ['--check', path.join(tmpDir, mjsName)], { stdio: 'pipe' });
     }
 
-    const connectBat = await fs.readFile(path.join(tmpDir, 'Conectar-Jarvis.bat'), 'utf8');
-    assert.ok(connectBat.includes('\r\n'), 'Conectar-Jarvis.bat deve usar CRLF');
-    assert.ok(!/^\s*(tle|\/d|et|9009)\s*$/im.test(connectBat), 'Conectar-Jarvis.bat nao pode ter comandos quebrados');
-    assert.ok(connectBat.includes('connect-jarvis.mjs'), 'Conectar-Jarvis.bat deve chamar connect-jarvis.mjs');
+    for (const batName of [
+      'Conectar-Jarvis.bat',
+      'instalar-autostart-windows.bat',
+      'remover-autostart-windows.bat',
+      'parear-no-navegador.bat',
+      'iniciar-jarvis-agente.bat',
+    ]) {
+      const bat = await fs.readFile(path.join(tmpDir, batName), 'utf8');
+      assert.ok(bat.includes('\r\n'), `${batName} deve usar CRLF`);
+      assert.ok(!bat.replace(/=="\\"/g, '').includes('\\"'), `${batName} nao pode conter escape invalido \\" do cmd.exe`);
+      assert.ok(!/\)\s*else\s*\(|^\s*if\b.*\(\s*$/im.test(bat), `${batName} nao pode usar bloco if (...) com caminhos`);
+      assert.ok(!/^\s*(tle|\/d|et|9009)\s*$/im.test(bat), `${batName} nao pode ter comandos quebrados`);
+    }
+
+    const vbs = await fs.readFile(path.join(tmpDir, 'iniciar-oculto.vbs'), 'utf8');
+    assert.ok(vbs.includes('\r\n'), 'iniciar-oculto.vbs deve usar CRLF');
+    assert.ok(!vbs.includes('\\"'), 'iniciar-oculto.vbs nao pode conter escape JS \\"');
+    assert.ok(vbs.includes('agent-watchdog.mjs'), 'iniciar-oculto.vbs deve apontar para agent-watchdog.mjs');
 
     const manifest = JSON.parse(
       await fs.readFile(path.join(tmpDir, 'chrome-extension/manifest.json'), 'utf8')
@@ -86,6 +113,12 @@ async function runSingleRound(roundIdx) {
       ),
       'manifest.json deve registrar cockpit-relay.js'
     );
+
+    // Executar setup-jarvis.mjs dentro da pasta com espacos e parenteses
+    execFileSync(process.execPath, [path.join(tmpDir, 'setup-jarvis.mjs')], {
+      cwd: tmpDir,
+      stdio: 'pipe',
+    });
 
     // 2. Subir agent.mjs na porta base efêmera
     const agentProc1 = spawn(process.execPath, [path.join(tmpDir, 'agent.mjs')], {
@@ -268,19 +301,55 @@ async function runSingleRound(roundIdx) {
     });
     assert.equal(fbStatusRes.status, 200);
 
-    // 6. Testar fallback multi-origem da chave Gemini no servidor
+    // 6. Testar fallback multi-origem da chave Gemini + degradacao limpa sem chave
     const prevGemini = process.env.GEMINI_API_KEY;
     const prevApi = process.env.API_KEY;
+    const prevOr = process.env.OPENROUTER_API_KEY;
+    const prevGroq = process.env.GROQ_API_KEY;
     try {
       delete process.env.GEMINI_API_KEY;
       process.env.API_KEY = `test_fallback_key_round_${roundIdx}`;
       assert.equal(resolveGeminiApiKey(), `test_fallback_key_round_${roundIdx}`);
       assert.equal(isGeminiConfigured(), true);
+      assert.ok(getOptionalGeminiClient() !== null);
+
+      if (roundIdx === 1) {
+        delete process.env.API_KEY;
+        delete process.env.OPENROUTER_API_KEY;
+        delete process.env.GROQ_API_KEY;
+        if (!resolveGeminiApiKey()) {
+          assert.equal(getOptionalGeminiClient(), null);
+          const chatRes = await routeCognitiveChat({
+            messages: [{ role: 'user', text: 'Olá Jarvis, tudo bem?' }],
+            systemInstruction: 'Responda em português.',
+            tools: [],
+            cognitiveMode: 'balanced',
+          });
+          assert.ok(typeof chatRes.replyText === 'string' && chatRes.replyText.length > 10);
+
+          const musicRes = await generateMusicCompositionDeliverable({
+            geminiClient: null,
+            prompt: 'Música synthwave sobre código limpo',
+            crossReviewEnabled: false,
+          });
+          assert.equal(musicRes.deliverable.kind, 'music_composition');
+
+          const dealRes = await searchBestProductDeals({
+            geminiClient: null,
+            query: 'SSD NVMe 1TB',
+          });
+          assert.ok(Array.isArray(dealRes.verifiedUrls) && dealRes.verifiedUrls.length > 0);
+        }
+      }
     } finally {
       if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = prevGemini;
       if (prevApi === undefined) delete process.env.API_KEY;
       else process.env.API_KEY = prevApi;
+      if (prevOr === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = prevOr;
+      if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = prevGroq;
     }
   } finally {
     for (const child of spawnedChildren) {
@@ -289,7 +358,7 @@ async function runSingleRound(roundIdx) {
     for (const srv of serversToClose) {
       await new Promise((resolve) => srv.close(() => resolve()));
     }
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 }
 

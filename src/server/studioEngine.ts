@@ -1,4 +1,9 @@
 import { type GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import {
+  raceOpenModelsParallel,
+  resolveExternalBench,
+  stripJsonFences,
+} from './cloudCatalog.ts';
 import type {
   CrossReviewReport,
   SpecialistDomain,
@@ -224,7 +229,7 @@ export async function inspectTargetUrlDeep(rawUrl: string): Promise<DeepReverseR
 }
 
 export async function analyzeVideoMultimodal(params: {
-  geminiClient: GoogleGenAI;
+  geminiClient?: GoogleGenAI | null;
   frames: Array<{ timeSec: number; dataUrl: string }>;
   fileName?: string;
   durationSec?: number;
@@ -277,54 +282,87 @@ Entregue em JSON estrito:
 
   parts.push({ text: prompt });
 
-  const callVision = async (model: string) =>
-    params.geminiClient.models.generateContent({
-      model,
-      contents: { parts },
-      config: {
-        ...(model === 'gemini-4-hydrogen'
-          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
-          : {}),
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: { type: Type.STRING },
-            title: { type: Type.STRING },
-            referenceNotes: { type: Type.STRING },
-            cuts: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  startSec: { type: Type.NUMBER },
-                  endSec: { type: Type.NUMBER },
-                  visual: { type: Type.STRING },
-                  caption: { type: Type.STRING },
-                  transition: { type: Type.STRING },
-                  sfx: { type: Type.STRING },
+  let raw = '{}';
+  if (params.geminiClient) {
+    const callVision = async (model: string) =>
+      params.geminiClient!.models.generateContent({
+        model,
+        contents: { parts },
+        config: {
+          ...(model === 'gemini-4-hydrogen'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
+            : {}),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: { type: Type.STRING },
+              title: { type: Type.STRING },
+              referenceNotes: { type: Type.STRING },
+              cuts: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    startSec: { type: Type.NUMBER },
+                    endSec: { type: Type.NUMBER },
+                    visual: { type: Type.STRING },
+                    caption: { type: Type.STRING },
+                    transition: { type: Type.STRING },
+                    sfx: { type: Type.STRING },
+                  },
+                  required: ['startSec', 'endSec', 'visual', 'caption', 'transition', 'sfx'],
                 },
-                required: ['startSec', 'endSec', 'visual', 'caption', 'transition', 'sfx'],
               },
+              srtSubtitles: { type: Type.STRING },
+              ffmpegCommand: { type: Type.STRING },
             },
-            srtSubtitles: { type: Type.STRING },
-            ffmpegCommand: { type: Type.STRING },
+            required: ['summary', 'title', 'cuts', 'srtSubtitles', 'ffmpegCommand'],
           },
-          required: ['summary', 'title', 'cuts', 'srtSubtitles', 'ffmpegCommand'],
         },
-      },
-    });
+      });
 
-  let resp: { text?: string };
-  try {
-    resp = await callVision('gemini-4-hydrogen');
-  } catch {
-    resp = await callVision('gemini-3.5-flash-lite');
+    let resp: { text?: string };
+    try {
+      resp = await callVision('gemini-4-hydrogen');
+    } catch {
+      resp = await callVision('gemini-3.5-flash-lite');
+    }
+    raw = (resp.text || '{}').trim();
+  } else {
+    const bench = await resolveExternalBench({ domain: 'studio_creative' });
+    const openWinner = await raceOpenModelsParallel({
+      candidates: bench,
+      systemInstruction: 'Você é o Diretor de Edição de Vídeo do Jarvis. Responda APENAS JSON válido.',
+      messages: [
+        {
+          role: 'user',
+          text: `${prompt}\nObservação: foram extraídos ${safeFrames.length} keyframes nos timestamps ${safeFrames.map((f) => `${f.timeSec.toFixed(1)}s`).join(', ')}. Monte um plano estruturado de edição e comando FFmpeg leve sem inventar detalhes visuais não observados.`,
+        },
+      ],
+      jsonMode: true,
+    });
+    if (openWinner?.text) {
+      raw = openWinner.text;
+    } else {
+      raw = JSON.stringify({
+        summary: `Recebi ${safeFrames.length} keyframe(s) de "${params.fileName || 'video.mp4'}" (${dur}s, ${aspect}). Estruturei uma linha de cortes base e comando FFmpeg otimizado para 8 GB RAM; para inspeção visual pixel a pixel dos frames, configure GEMINI_API_KEY nas variáveis do servidor.`,
+        title: params.fileName || 'Plano Base de Edição',
+        referenceNotes: `Keyframes analisados por timestamp: ${safeFrames.map((f) => `${f.timeSec.toFixed(1)}s`).join(', ')}.`,
+        cuts: safeFrames.slice(0, 4).map((f, idx) => ({
+          startSec: Number(f.timeSec.toFixed(1)),
+          endSec: Number(Math.min(dur, (safeFrames[idx + 1]?.timeSec ?? f.timeSec + 3)).toFixed(1)),
+          visual: `Trecho ${idx + 1} (${aspect})`,
+          caption: idx === 0 ? 'Gancho inicial' : `Cena ${idx + 1}`,
+          transition: idx === 0 ? 'Zoom sutil' : 'Corte seco',
+          sfx: idx === 0 ? 'Impact hit' : 'Whoosh sutil',
+        })),
+      });
+    }
   }
 
-  const raw = (resp.text || '{}').trim();
-  const jsonText = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-  const parsed = JSON.parse(jsonText) as {
+  const jsonText = stripJsonFences(raw);
+  let parsed: {
     summary?: string;
     title?: string;
     referenceNotes?: string;
@@ -338,7 +376,12 @@ Entregue em JSON estrito:
     }>;
     srtSubtitles?: string;
     ffmpegCommand?: string;
-  };
+  } = {};
+  try {
+    parsed = JSON.parse(jsonText) as typeof parsed;
+  } catch {
+    parsed = {};
+  }
 
   const cleanCuts = Array.isArray(parsed.cuts) && parsed.cuts.length > 0
     ? parsed.cuts.map((c) => ({
@@ -388,7 +431,7 @@ Entregue em JSON estrito:
 }
 
 export async function generateMusicCompositionDeliverable(params: {
-  geminiClient: GoogleGenAI;
+  geminiClient?: GoogleGenAI | null;
   prompt: string;
   crossReviewEnabled?: boolean;
   referenceContext?: string;
@@ -410,10 +453,22 @@ Preencha todas as seções completas (Verso 1, Pré-Refrão, Refrão, Verso 2, P
   const userPrompt = `Pedido criativo do operador: "${params.prompt.slice(0, 1200)}"
 ${params.referenceContext ? `\nReferência criativa:\n${params.referenceContext.slice(0, 1200)}` : ''}
 
-Retorne APENAS JSON válido seguindo exatamente o esquema especificado.`;
+Retorne APENAS JSON válido seguindo exatamente o esquema:
+{
+  "title": string,
+  "summary": string,
+  "genre": string,
+  "bpm": number,
+  "musicalKey": string,
+  "mood": string,
+  "instrumentation": string,
+  "vocalStyle": string,
+  "audioPrompt": string,
+  "sections": [{ "section": string, "lyrics": string, "performanceCue": string }]
+}`;
 
   const callMusic = async (model: string) =>
-    params.geminiClient.models.generateContent({
+    params.geminiClient!.models.generateContent({
       model,
       contents: userPrompt,
       config: {
@@ -463,21 +518,76 @@ Retorne APENAS JSON válido seguindo exatamente o esquema especificado.`;
       },
     });
 
-  let resp: { text?: string };
+  let raw = '{}';
   let execProvider = 'Gemini 4 Hydrogen';
-  try {
-    resp = await callMusic('gemini-4-hydrogen');
-  } catch {
-    execProvider = 'Gemini 3.5 Flash Lite';
-    resp = await callMusic('gemini-3.5-flash-lite');
+
+  if (params.geminiClient) {
+    try {
+      const resp = await callMusic('gemini-4-hydrogen');
+      raw = (resp.text || '{}').trim();
+    } catch {
+      try {
+        execProvider = 'Gemini 3.5 Flash Lite';
+        const resp = await callMusic('gemini-3.5-flash-lite');
+        raw = (resp.text || '{}').trim();
+      } catch {
+        execProvider = 'Bancada Aberta';
+      }
+    }
+  } else {
+    execProvider = 'Bancada Aberta';
   }
 
-  const raw = (resp.text || '{}').trim();
-  const jsonSlice = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-  const parsed = JSON.parse(jsonSlice) as Partial<StudioMusicSpec> & {
+  if (raw === '{}' || execProvider === 'Bancada Aberta') {
+    const bench = await resolveExternalBench({ domain: 'music_composition' });
+    const openWinner = await raceOpenModelsParallel({
+      candidates: bench,
+      systemInstruction: sys,
+      messages: [{ role: 'user', text: userPrompt }],
+      jsonMode: true,
+    });
+    if (openWinner?.text) {
+      raw = openWinner.text;
+      execProvider = openWinner.providerLabel;
+    } else if (raw === '{}') {
+      execProvider = 'Estúdio Musical (Modo Local)';
+      raw = JSON.stringify({
+        title: `Rascunho Musical: ${params.prompt.slice(0, 48)}`,
+        summary:
+          'Estrutura de composição criada no Estúdio. Configure GEMINI_API_KEY ou uma chave gratuita (OpenRouter/Groq) em Secrets para gerar letras completas por IA.',
+        genre: 'Pop / Synthwave',
+        bpm: 108,
+        musicalKey: 'Am',
+        mood: 'Cinematográfico',
+        instrumentation: 'Sintetizador analógico, baixo pulsante, bateria eletrônica e guitarra limpa',
+        vocalStyle: 'Voz principal expressiva em português',
+        audioPrompt: `Modern Brazilian Pop Synthwave, 108 BPM, warm analog synths, punchy drums, expressive vocal`,
+        sections: [
+          {
+            section: 'Verso 1',
+            performanceCue: 'Voz íntima + pad suave',
+            lyrics: `No brilho da tela a ideia ganhou direção\nCada compasso sustenta o peso da criação`,
+          },
+          {
+            section: 'Refrão',
+            performanceCue: 'Entrada completa de bateria e synth',
+            lyrics: `Sobe o volume, acerta o tom da estação\nQuando a chave estiver ativa nasce a próxima canção`,
+          },
+        ],
+      });
+    }
+  }
+
+  const jsonSlice = stripJsonFences(raw);
+  let parsed: Partial<StudioMusicSpec> & {
     title?: string;
     summary?: string;
-  };
+  } = {};
+  try {
+    parsed = JSON.parse(jsonSlice) as typeof parsed;
+  } catch {
+    parsed = {};
+  }
 
   const cleanSections: StudioMusicSection[] = Array.isArray(parsed.sections) && parsed.sections.length > 0
     ? parsed.sections.map((s) => ({

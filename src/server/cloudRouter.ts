@@ -23,6 +23,7 @@ import {
   FAMILY_DISPLAY_NAME,
   formatOpenModelShortName,
   getGeminiClient,
+  getOptionalGeminiClient,
   isFailoverError,
   isGeminiConfigured,
   isModelInCooldown,
@@ -39,9 +40,13 @@ export {
   getCloudProvidersStatus,
   getGeminiClient,
   getLiveGeminiClient,
+  getOptionalGeminiClient,
   isGeminiConfigured,
   isQuotaError,
   QuotaExhaustedBenchError,
+  raceOpenModelsParallel,
+  resolveExternalBench,
+  resolveExternalProviderKeys,
   resolveGeminiApiKey,
   runIdleBenchmarkProbe,
   type TaskComplexityTier,
@@ -253,7 +258,7 @@ export async function routeCognitiveChat(params: {
   externalSignal?: AbortSignal;
 }): Promise<RoutedChatResult & { usedModelId?: string; usedProviderId?: string; latencyMs?: number }> {
   const routeStartMs = Date.now();
-  const ai = getGeminiClient();
+  const ai = getOptionalGeminiClient();
   const latestUserText = params.messages[params.messages.length - 1]?.text || '';
   const triage = classifyDomainZeroToken(latestUserText);
   const mode = params.cognitiveMode;
@@ -272,6 +277,9 @@ export async function routeCognitiveChat(params: {
     useSearchAndUrl?: boolean;
     includeTools?: boolean;
   }): Promise<GenerateContentResponse> => {
+    if (!ai) {
+      throw new Error('GEMINI_UNCONFIGURED');
+    }
     const tools: Tool[] = [];
     if (opts.useSearchAndUrl) {
       tools.push({ googleSearch: {} });
@@ -487,12 +495,13 @@ export async function routeCognitiveChat(params: {
 
   const shouldTryOpenBenchFirst =
     !forceGeminiByDecision &&
-    !requiresNativeGeminiTools &&
-    ((params.overrideDecision === 'accept_switch' && params.overrideTargetFamily !== 'gemini') ||
-      (params.overrideDecision === 'keep_requested' && benchFamilyFilter !== 'auto') ||
-      (routingPriority === 'open_ceiling_first' && isHeavyCeilingTask) ||
-      (routingPriority === 'auto_domain' && isHeavyCeilingTask) ||
-      (routingPriority === 'gemini_first' && mode === 'multi_ai'));
+    ((!ai && externalBench.length > 0) ||
+      (!requiresNativeGeminiTools &&
+        ((params.overrideDecision === 'accept_switch' && params.overrideTargetFamily !== 'gemini') ||
+          (params.overrideDecision === 'keep_requested' && benchFamilyFilter !== 'auto') ||
+          (routingPriority === 'open_ceiling_first' && isHeavyCeilingTask) ||
+          (routingPriority === 'auto_domain' && isHeavyCeilingTask) ||
+          (routingPriority === 'gemini_first' && mode === 'multi_ai'))));
 
   if (
     complexityTier === 'trivial_quick' &&
@@ -500,7 +509,7 @@ export async function routeCognitiveChat(params: {
     !explicitAsk.family &&
     !params.overrideDecision
   ) {
-    if (routingPriority === 'open_ceiling_first' && externalBench.length > 0) {
+    if ((routingPriority === 'open_ceiling_first' || !ai) && externalBench.length > 0) {
       const fastOpen = [...externalBench].sort((a, b) => {
         const aFast = /(scout|small|32b|mini|8b)/i.test(a.model) ? 1 : 0;
         const bFast = /(scout|small|32b|mini|8b)/i.test(b.model) ? 1 : 0;
@@ -529,27 +538,29 @@ export async function routeCognitiveChat(params: {
       }
     }
 
-    try {
-      const liteResp = await callGemini({
-        model: 'gemini-3.5-flash-lite',
-        includeTools: false,
-      });
-      const liteText = (liteResp.text ?? '').trim();
-      if (liteText) {
-        return {
-          replyText: liteText,
-          providerLabel: 'Gemini 3.5 Flash Lite · Via Ágil',
-          specialistDomain: triage.domain,
-          specialistLabel: triage.specialistLabel,
-          functionCalls: [],
-          sources: [],
-          usedModelId: 'gemini-3.5-flash-lite',
-          usedProviderId: 'gemini',
-          latencyMs: Date.now() - routeStartMs,
-        };
+    if (ai) {
+      try {
+        const liteResp = await callGemini({
+          model: 'gemini-3.5-flash-lite',
+          includeTools: false,
+        });
+        const liteText = (liteResp.text ?? '').trim();
+        if (liteText) {
+          return {
+            replyText: liteText,
+            providerLabel: 'Gemini 3.5 Flash Lite · Via Ágil',
+            specialistDomain: triage.domain,
+            specialistLabel: triage.specialistLabel,
+            functionCalls: [],
+            sources: [],
+            usedModelId: 'gemini-3.5-flash-lite',
+            usedProviderId: 'gemini',
+            latencyMs: Date.now() - routeStartMs,
+          };
+        }
+      } catch {
+        // Segue para o nucleo principal se Flash Lite falhar
       }
-    } catch {
-      // Segue para o nucleo principal se Flash Lite falhar
     }
   }
 
@@ -591,6 +602,41 @@ export async function routeCognitiveChat(params: {
     return {
       replyText: `Não consegui executar exclusivamente em ${famLabel} agora porque não há nenhuma chave gratuita configurada com essa família ativa (ou os modelos dela estão em pausa de cota 429 no momento). Você pode ativar a chave gratuita em MCP & Módulos > Settings > Secrets, ou me autorizar a executar no Gemini 4 Hydrogen.`,
       providerLabel: 'Conselheiro Cognitivo Jarvis',
+      specialistDomain: triage.domain,
+      specialistLabel: triage.specialistLabel,
+      functionCalls: [],
+      sources: [],
+    };
+  }
+
+  if (!ai) {
+    if (externalBench.length > 0) {
+      const racedOpen = await raceOpenModelsParallel({
+        candidates: externalBench,
+        systemInstruction: params.systemInstruction,
+        messages: params.messages,
+        maxParallel: 3,
+        timeoutMs: 8500,
+        externalSignal: params.externalSignal,
+      });
+      if (racedOpen) {
+        return {
+          replyText: racedOpen.text,
+          providerLabel: racedOpen.providerLabel,
+          specialistDomain: triage.domain,
+          specialistLabel: triage.specialistLabel,
+          functionCalls: [],
+          sources: [],
+          usedModelId: racedOpen.modelId,
+          usedProviderId: racedOpen.providerId,
+          latencyMs: racedOpen.latencyMs,
+        };
+      }
+    }
+    return {
+      replyText:
+        'Nenhum provedor de IA está configurado no servidor no momento. Defina GEMINI_API_KEY (ou API_KEY) — ou uma chave gratuita (GROQ_API_KEY, OPENROUTER_API_KEY, GITHUB_MODELS_TOKEN ou MISTRAL_API_KEY) — em Settings > Secrets ou no arquivo .env para conversar normalmente.',
+      providerLabel: 'Jarvis · Chave de IA Necessária',
       specialistDomain: triage.domain,
       specialistLabel: triage.specialistLabel,
       functionCalls: [],

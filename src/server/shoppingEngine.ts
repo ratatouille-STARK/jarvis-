@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dns from 'dns/promises';
 import net from 'net';
+import { resolveExternalProviderKeys } from './cloudCatalog.ts';
 import type { ShoppingDealOption } from '../types/jarvis.ts';
 
 function isPrivateOrBlockedIp(ip: string): boolean {
@@ -198,38 +199,39 @@ interface ExternalLlmEndpoint {
 }
 
 function getExternalShoppingEndpoints(): ExternalLlmEndpoint[] {
+  const keys = resolveExternalProviderKeys();
   const list: ExternalLlmEndpoint[] = [];
-  if (process.env.GROQ_API_KEY) {
+  if (keys.groq) {
     list.push({
       name: 'Groq',
       url: 'https://api.groq.com/openai/v1/chat/completions',
-      apiKey: process.env.GROQ_API_KEY,
+      apiKey: keys.groq,
       model: 'llama-3.3-70b-versatile',
     });
   }
-  if (process.env.OPENROUTER_API_KEY) {
+  if (keys.openrouter) {
     list.push({
       name: 'OpenRouter',
       url: 'https://openrouter.ai/api/v1/chat/completions',
-      apiKey: process.env.OPENROUTER_API_KEY,
+      apiKey: keys.openrouter,
       model: 'meta-llama/llama-3.3-70b-instruct:free',
       extraHeaders: { 'X-Title': 'Jarvis Shopping Fallback' },
     });
   }
-  if (process.env.MISTRAL_API_KEY) {
+  if (keys.mistral) {
     list.push({
       name: 'Mistral',
       url: 'https://api.mistral.ai/v1/chat/completions',
-      apiKey: process.env.MISTRAL_API_KEY,
+      apiKey: keys.mistral,
       model: 'mistral-small-latest',
     });
   }
-  if (process.env.GITHUB_MODELS_TOKEN) {
+  if (keys.github) {
     list.push({
       name: 'GitHub Models',
-      url: 'https://models.inference.ai.azure.com/chat/completions',
-      apiKey: process.env.GITHUB_MODELS_TOKEN,
-      model: 'gpt-4o-mini',
+      url: 'https://models.github.ai/inference/chat/completions',
+      apiKey: keys.github,
+      model: 'openai/gpt-4.1-mini',
     });
   }
   return list;
@@ -295,14 +297,14 @@ function buildMarketplaceSearchFallbacks(cleanQuery: string): Array<[string, str
 }
 
 export async function searchBestProductDeals(params: {
-  geminiClient: GoogleGenAI;
+  geminiClient?: GoogleGenAI | null;
   query: string;
   locationHint?: string;
 }): Promise<ShoppingSearchResult> {
   const cleanQuery = params.query.trim().slice(0, 220);
   const locationHint = (params.locationHint || 'Campo Maior - PI').trim().slice(0, 80);
 
-  // Passo 1: Busca fundamentada com Google Search real (com cascata anti-429)
+  // Passo 1: Busca fundamentada com Google Search real (com cascata anti-429 e fallback sem Gemini)
   const searchPrompt = `Você é o motor de compras verificadas do JARVIS.
 Pesquise preços e links reais atuais para: "${cleanQuery}"
 Destino de frete do operador: ${locationHint} (Piauí, Brasil).
@@ -317,38 +319,46 @@ REGRAS CRÍTICAS:
   let rawText = '';
   let usedQuotaFallback = false;
 
-  try {
-    const searchRes = await params.geminiClient.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: searchPrompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    });
-    groundingChunks = searchRes.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-    rawText = searchRes.text || '';
-  } catch (err1) {
-    const msg1 = err1 instanceof Error ? err1.message : String(err1);
-    if (!/(429|quota|resource_exhausted|rate)/i.test(msg1)) {
-      throw err1;
-    }
+  if (!params.geminiClient) {
+    usedQuotaFallback = true;
+    const extText = await callExternalOpenAiLlm(
+      `Busque e oriente objetivamente em português o operador sobre faixa de preço esperada, cuidados de compra e melhor estratégia de frete para "${cleanQuery}" com destino ${locationHint}. NÃO invente URLs de produto.`
+    );
+    rawText = extText || '';
+  } else {
     try {
-      const searchResLite = await params.geminiClient.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
+      const searchRes = await params.geminiClient.models.generateContent({
+        model: 'gemini-4-hydrogen',
         contents: searchPrompt,
         config: {
           tools: [{ googleSearch: {} }],
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
-      groundingChunks = searchResLite.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-      rawText = searchResLite.text || '';
-    } catch {
-      usedQuotaFallback = true;
-      const extText = await callExternalOpenAiLlm(
-        `O Google Search está temporariamente em cota 429. Oriente rapidamente em português o operador sobre faixa de preço esperada, cuidados de compra e melhor estratégia de frete para "${cleanQuery}" com destino ${locationHint}. NÃO invente URLs de produto.`
-      );
-      rawText = extText || '';
+      groundingChunks = searchRes.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      rawText = searchRes.text || '';
+    } catch (err1) {
+      const msg1 = err1 instanceof Error ? err1.message : String(err1);
+      if (!/(429|quota|resource_exhausted|rate)/i.test(msg1)) {
+        throw err1;
+      }
+      try {
+        const searchResLite = await params.geminiClient.models.generateContent({
+          model: 'gemini-3.5-flash-lite',
+          contents: searchPrompt,
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
+        });
+        groundingChunks = searchResLite.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+        rawText = searchResLite.text || '';
+      } catch {
+        usedQuotaFallback = true;
+        const extText = await callExternalOpenAiLlm(
+          `O Google Search está temporariamente em cota 429. Oriente rapidamente em português o operador sobre faixa de preço esperada, cuidados de compra e melhor estratégia de frete para "${cleanQuery}" com destino ${locationHint}. NÃO invente URLs de produto.`
+        );
+        rawText = extText || '';
+      }
     }
   }
 
@@ -402,39 +412,51 @@ Extraia até 5 opções reais comparáveis para "${cleanQuery}". Use EXATAMENTE 
     }>;
   } = {};
 
-  try {
-    const structRes = await params.geminiClient.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: structPrompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            comparisonSummary: { type: Type.STRING },
-            options: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  store: { type: Type.STRING },
-                  priceText: { type: Type.STRING },
-                  shippingNote: { type: Type.STRING },
-                  url: { type: Type.STRING },
-                  reason: { type: Type.STRING },
+  if (params.geminiClient) {
+    try {
+      const structRes = await params.geminiClient.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: structPrompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              comparisonSummary: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    store: { type: Type.STRING },
+                    priceText: { type: Type.STRING },
+                    shippingNote: { type: Type.STRING },
+                    url: { type: Type.STRING },
+                    reason: { type: Type.STRING },
+                  },
+                  required: ['title', 'store', 'priceText', 'shippingNote', 'url'],
                 },
-                required: ['title', 'store', 'priceText', 'shippingNote', 'url'],
               },
             },
+            required: ['comparisonSummary', 'options'],
           },
-          required: ['comparisonSummary', 'options'],
         },
-      },
-    });
-    parsed = JSON.parse((structRes.text || '{}').trim()) as typeof parsed;
-  } catch {
-    usedQuotaFallback = true;
+      });
+      parsed = JSON.parse((structRes.text || '{}').trim()) as typeof parsed;
+    } catch {
+      usedQuotaFallback = true;
+      const extJsonRaw = await callExternalOpenAiLlm(structPrompt, true);
+      if (extJsonRaw) {
+        try {
+          const jsonMatch = extJsonRaw.match(/\{[\s\S]*\}/);
+          parsed = JSON.parse(jsonMatch ? jsonMatch[0] : extJsonRaw) as typeof parsed;
+        } catch {
+          parsed = {};
+        }
+      }
+    }
+  } else {
     const extJsonRaw = await callExternalOpenAiLlm(structPrompt, true);
     if (extJsonRaw) {
       try {

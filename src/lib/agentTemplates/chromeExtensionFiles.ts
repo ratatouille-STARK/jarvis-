@@ -42,10 +42,21 @@ export const CHROME_BRIDGE_CONFIG_JS = `globalThis.JARVIS_BRIDGE_CONFIG = {
 `;
 
 export const CHROME_COCKPIT_RELAY_JS = `// Jarvis Cockpit PNA Relay (MV3): ponte transparente quando o Chrome bloqueia fetch HTTPS -> 127.0.0.1
+try {
+  window.postMessage({ source: 'jarvis-extension-relay', type: 'JARVIS_RELAY_READY' }, '*');
+} catch {}
+
 window.addEventListener('message', (event) => {
   if (event.source !== window) return;
   const data = event.data;
-  if (!data || data.source !== 'jarvis-cockpit' || data.type !== 'JARVIS_RELAY_FETCH') return;
+  if (!data || data.source !== 'jarvis-cockpit') return;
+
+  if (data.type === 'JARVIS_RELAY_PING') {
+    window.postMessage({ source: 'jarvis-extension-relay', type: 'JARVIS_RELAY_READY' }, '*');
+    return;
+  }
+
+  if (data.type !== 'JARVIS_RELAY_FETCH') return;
   const requestId = String(data.requestId || '');
   if (!requestId) return;
 
@@ -219,7 +230,37 @@ function isAllowedLocalBridgeUrl(rawUrl) {
   }
 }
 
-async function relayFetchLocalAgent(msg) {
+function isTrustedCockpitSender(sender) {
+  const rawUrl = String((sender && (sender.origin || sender.url || (sender.tab && sender.tab.url))) || '').trim();
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'https:' && (u.hostname.endsWith('.run.app') || u.hostname === 'aistudio.google.com')) {
+      return true;
+    }
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchWithShortTimeout(url, options, timeoutMs) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs || 2200) : null;
+  try {
+    return await fetch(url, {
+      ...options,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function relayFetchLocalAgent(msg, sender) {
   const rawTarget = String(msg.url || '');
   if (!isAllowedLocalBridgeUrl(rawTarget)) {
     return { ok: false, status: 403, error: 'URL de relay bloqueada por seguranca.' };
@@ -227,19 +268,65 @@ async function relayFetchLocalAgent(msg) {
   const parsed = new URL(rawTarget);
   const pathAndQuery = parsed.pathname + parsed.search;
   const bases = getCandidateBaseUrls(parsed.origin);
-  const shouldSweep = pathAndQuery.startsWith('/health') || pathAndQuery.startsWith('/pair/claim') || pathAndQuery.startsWith('/status');
+  const shouldSweep =
+    pathAndQuery.startsWith('/health') ||
+    pathAndQuery.startsWith('/pair/claim') ||
+    pathAndQuery.startsWith('/status');
+
+  // Quando Chrome bloqueia HTTPS -> 127.0.0.1, permite que o cockpit confiavel recupere
+  // o token pre-pareado do bridge-config.js apos validar /status vivo no agente local.
+  if (parsed.pathname === '/pair/claim' && isTrustedCockpitSender(sender)) {
+    const cfg = getBridgeCfg();
+    if (cfg && typeof cfg.token === 'string' && cfg.token.trim().length >= 16) {
+      for (const base of bases) {
+        try {
+          const checkRes = await fetchWithShortTimeout(
+            base + '/status?cli=1',
+            {
+              method: 'GET',
+              headers: { Authorization: 'Bearer ' + cfg.token.trim() },
+            },
+            1800
+          );
+          if (checkRes.ok) {
+            const statusData = await checkRes.json().catch(() => ({}));
+            activeBaseUrl = base;
+            return {
+              ok: true,
+              status: 200,
+              data: {
+                ok: true,
+                token: cfg.token.trim(),
+                url: base,
+                port: statusData && typeof statusData.port === 'number' ? statusData.port : undefined,
+                version: statusData && statusData.version ? String(statusData.version) : '6.0.0',
+              },
+              resolvedUrl: base,
+            };
+          }
+        } catch {
+          // Tenta proxima porta candidata
+        }
+      }
+    }
+  }
 
   const tryList = shouldSweep ? bases : [parsed.origin];
   let lastError = 'Agente local offline.';
+  let lastNonOk = null;
 
   for (const base of tryList) {
     const fullUrl = base + pathAndQuery;
     try {
-      const res = await fetch(fullUrl, {
-        method: String(msg.method || 'GET').toUpperCase(),
-        headers: msg.headers && typeof msg.headers === 'object' ? msg.headers : {},
-        ...(msg.body !== undefined ? { body: String(msg.body) } : {}),
-      });
+      const res = await fetchWithShortTimeout(
+        fullUrl,
+        {
+          method: String(msg.method || 'GET').toUpperCase(),
+          headers: msg.headers && typeof msg.headers === 'object' ? msg.headers : {},
+          ...(msg.body !== undefined ? { body: String(msg.body) } : {}),
+        },
+        shouldSweep ? 2200 : 12000
+      );
       const text = await res.text();
       let data = {};
       try {
@@ -249,24 +336,38 @@ async function relayFetchLocalAgent(msg) {
       }
       if (res.ok) {
         activeBaseUrl = base;
+        return {
+          ok: true,
+          status: res.status,
+          data,
+          resolvedUrl: base,
+        };
       }
-      return {
-        ok: res.ok,
-        status: res.status,
-        data,
-        resolvedUrl: base,
-      };
+      if (!lastNonOk) {
+        lastNonOk = {
+          ok: false,
+          status: res.status,
+          data,
+          resolvedUrl: base,
+        };
+      }
+      if (!shouldSweep) {
+        return lastNonOk;
+      }
     } catch (err) {
       lastError = err && err.message ? err.message : 'Falha de conexao';
     }
   }
 
+  if (lastNonOk) {
+    return lastNonOk;
+  }
   return { ok: false, status: 0, error: lastError };
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.type !== 'JARVIS_RELAY_FETCH') return false;
-  void relayFetchLocalAgent(msg)
+  void relayFetchLocalAgent(msg, sender)
     .then((result) => sendResponse(result))
     .catch((err) =>
       sendResponse({ ok: false, status: 0, error: err && err.message ? err.message : 'Erro interno no relay' })

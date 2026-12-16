@@ -1,8 +1,8 @@
 export const AI_STUDIO_APP_URL =
-  'https://aistudio.google.com/apps/6e967b23-a860-4e1e-b060-1b37d44269db?showAssistant=true&showPreview=true&fullscreenApplet=true';
+  'https://aistudio.google.com/apps/de83df4f-363d-4c96-a9a3-fa6326cfd947?showAssistant=true&showPreview=true&fullscreenApplet=true';
 export const DEFAULT_COCKPIT_URL = AI_STUDIO_APP_URL;
-export const DEV_COCKPIT_ORIGIN = 'https://ais-dev-4z3lnrmmv6jzbtepbjjt27-512985079947.us-west2.run.app';
-export const PRE_COCKPIT_ORIGIN = 'https://ais-pre-4z3lnrmmv6jzbtepbjjt27-512985079947.us-west2.run.app';
+export const DEV_COCKPIT_ORIGIN = 'https://ais-dev-lbh54bamejepkx2av4fbl5-587380525985.us-east1.run.app';
+export const PRE_COCKPIT_ORIGIN = 'https://ais-pre-lbh54bamejepkx2av4fbl5-587380525985.us-east1.run.app';
 
 export function isValidAiStudioAppUrl(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;

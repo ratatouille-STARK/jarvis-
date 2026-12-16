@@ -48,19 +48,25 @@ function parseDotEnvKey(filePath: string, keyNames: string[]): string {
   return '';
 }
 
-function readLocalGeminiConfigKey(): string {
-  const candidates = [
+function getLocalConfigPaths(): string[] {
+  return [
     path.resolve(process.cwd(), '.jarvis-gemini.json'),
     path.resolve(process.cwd(), '.jarvis-agent-config.json'),
+    path.resolve(os.homedir(), '.jarvis-gemini.json'),
     path.resolve(os.homedir(), '.jarvis-agent-config.json'),
   ];
-  for (const cfgPath of candidates) {
+}
+
+function readLocalConfigField(jsonKeys: string[]): string {
+  for (const cfgPath of getLocalConfigPaths()) {
     try {
       if (!fs.existsSync(cfgPath)) continue;
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
-      const val = parsed.geminiApiKey ?? parsed.apiKey ?? parsed.GEMINI_API_KEY;
-      if (typeof val === 'string' && val.trim().length > 10) {
-        return val.trim();
+      for (const key of jsonKeys) {
+        const val = parsed[key];
+        if (typeof val === 'string' && val.trim().length > 8) {
+          return val.trim();
+        }
       }
     } catch {
       // Ignora JSON invalido/ausente
@@ -69,39 +75,56 @@ function readLocalGeminiConfigKey(): string {
   return '';
 }
 
-export function resolveGeminiApiKey(): string {
-  const direct =
-    process.env.GEMINI_API_KEY ||
-    process.env.API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.GOOGLE_GEMINI_API_KEY;
-  if (typeof direct === 'string' && direct.trim()) {
-    return direct.trim();
+export function resolveUnifiedSecretKey(envNames: string[], jsonKeys: string[] = []): string {
+  for (const name of envNames) {
+    const val = process.env[name];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
   }
 
-  const keyNames = ['GEMINI_API_KEY', 'API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_API_KEY'];
   for (const envFile of [
     path.resolve(process.cwd(), '.env.local'),
     path.resolve(process.cwd(), '.env'),
   ]) {
-    const found = parseDotEnvKey(envFile, keyNames);
+    const found = parseDotEnvKey(envFile, envNames);
     if (found) return found;
   }
 
-  return readLocalGeminiConfigKey();
+  if (jsonKeys.length > 0) {
+    return readLocalConfigField(jsonKeys);
+  }
+  return '';
+}
+
+export function resolveGeminiApiKey(): string {
+  return resolveUnifiedSecretKey(
+    ['GEMINI_API_KEY', 'API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_API_KEY'],
+    ['geminiApiKey', 'apiKey', 'GEMINI_API_KEY']
+  );
+}
+
+export function resolveExternalProviderKeys(): {
+  openrouter: string;
+  groq: string;
+  github: string;
+  mistral: string;
+} {
+  return {
+    openrouter: resolveUnifiedSecretKey(['OPENROUTER_API_KEY'], ['openrouterApiKey', 'OPENROUTER_API_KEY']),
+    groq: resolveUnifiedSecretKey(['GROQ_API_KEY'], ['groqApiKey', 'GROQ_API_KEY']),
+    github: resolveUnifiedSecretKey(['GITHUB_MODELS_TOKEN'], ['githubModelsToken', 'GITHUB_MODELS_TOKEN']),
+    mistral: resolveUnifiedSecretKey(['MISTRAL_API_KEY'], ['mistralApiKey', 'MISTRAL_API_KEY']),
+  };
 }
 
 export function isGeminiConfigured(): boolean {
   return Boolean(resolveGeminiApiKey());
 }
 
-export function getGeminiClient(): GoogleGenAI {
+export function getOptionalGeminiClient(): GoogleGenAI | null {
   const apiKey = resolveGeminiApiKey();
-  if (!apiKey) {
-    throw new Error(
-      'Chave Gemini não configurada no servidor (defina GEMINI_API_KEY ou API_KEY em Settings > Secrets ou no .env do servidor/agente local).'
-    );
-  }
+  if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -110,6 +133,16 @@ export function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+export function getGeminiClient(): GoogleGenAI {
+  const client = getOptionalGeminiClient();
+  if (!client) {
+    throw new Error(
+      'Chave Gemini não configurada no servidor (defina GEMINI_API_KEY ou API_KEY em Settings > Secrets ou no .env).'
+    );
+  }
+  return client;
 }
 
 export function getLiveGeminiClient(): GoogleGenAI | null {
@@ -581,14 +614,16 @@ export async function resolveExternalBench(params: {
     return base + bonus + rankingBonus;
   };
 
-  if (process.env.OPENROUTER_API_KEY) {
+  const keys = resolveExternalProviderKeys();
+
+  if (keys.openrouter) {
     const list = await discoverOpenRouterFreeModels(params.forceRefresh);
     for (const item of list) {
       bench.push({
         providerId: 'openrouter',
         providerName: 'OpenRouter :free',
         url: 'https://openrouter.ai/api/v1/chat/completions',
-        apiKey: process.env.OPENROUTER_API_KEY,
+        apiKey: keys.openrouter,
         model: item.model,
         family: item.family,
         tierScore: applyScore(item.model),
@@ -597,14 +632,14 @@ export async function resolveExternalBench(params: {
     }
   }
 
-  if (process.env.GROQ_API_KEY) {
-    const list = await discoverGroqModels(process.env.GROQ_API_KEY, params.forceRefresh);
+  if (keys.groq) {
+    const list = await discoverGroqModels(keys.groq, params.forceRefresh);
     for (const item of list) {
       bench.push({
         providerId: 'groq',
         providerName: 'Groq Free LPU',
         url: 'https://api.groq.com/openai/v1/chat/completions',
-        apiKey: process.env.GROQ_API_KEY,
+        apiKey: keys.groq,
         model: item.model,
         family: item.family,
         tierScore: applyScore(item.model),
@@ -612,13 +647,13 @@ export async function resolveExternalBench(params: {
     }
   }
 
-  if (process.env.GITHUB_MODELS_TOKEN) {
+  if (keys.github) {
     for (const id of CURATED_GITHUB_MODELS) {
       bench.push({
         providerId: 'github',
         providerName: 'GitHub Models',
         url: 'https://models.github.ai/inference/chat/completions',
-        apiKey: process.env.GITHUB_MODELS_TOKEN,
+        apiKey: keys.github,
         model: id,
         family: detectModelFamily(id),
         tierScore: applyScore(id),
@@ -626,13 +661,13 @@ export async function resolveExternalBench(params: {
     }
   }
 
-  if (process.env.MISTRAL_API_KEY) {
+  if (keys.mistral) {
     for (const id of CURATED_MISTRAL_MODELS) {
       bench.push({
         providerId: 'mistral',
         providerName: 'Mistral Free',
         url: 'https://api.mistral.ai/v1/chat/completions',
-        apiKey: process.env.MISTRAL_API_KEY,
+        apiKey: keys.mistral,
         model: id,
         family: detectModelFamily(id),
         tierScore: applyScore(id),
@@ -701,9 +736,10 @@ export async function getCloudProvidersStatus(forceRefresh = false): Promise<Clo
   const geminiDetails = buildModelTelemetryList('gemini', geminiConfigured, geminiModels);
   const geminiSum = summarizeProviderCooldown(geminiDetails, geminiConfigured);
 
-  const groqConfigured = Boolean(process.env.GROQ_API_KEY);
+  const extKeys = resolveExternalProviderKeys();
+  const groqConfigured = Boolean(extKeys.groq);
   const groqItems = groqConfigured
-    ? await discoverGroqModels(process.env.GROQ_API_KEY!, forceRefresh)
+    ? await discoverGroqModels(extKeys.groq, forceRefresh)
     : CURATED_GROQ_MODELS.map((id) => ({
         model: id,
         family: detectModelFamily(id),
@@ -712,12 +748,12 @@ export async function getCloudProvidersStatus(forceRefresh = false): Promise<Clo
   const groqDetails = buildModelTelemetryList('groq', groqConfigured, groqItems);
   const groqSum = summarizeProviderCooldown(groqDetails, groqConfigured);
 
-  const orConfigured = Boolean(process.env.OPENROUTER_API_KEY);
+  const orConfigured = Boolean(extKeys.openrouter);
   const orItems = await discoverOpenRouterFreeModels(forceRefresh);
   const orDetails = buildModelTelemetryList('openrouter', orConfigured, orItems);
   const orSum = summarizeProviderCooldown(orDetails, orConfigured);
 
-  const mistralConfigured = Boolean(process.env.MISTRAL_API_KEY);
+  const mistralConfigured = Boolean(extKeys.mistral);
   const mistralItems = CURATED_MISTRAL_MODELS.map((id) => ({
     model: id,
     family: detectModelFamily(id),
@@ -726,7 +762,7 @@ export async function getCloudProvidersStatus(forceRefresh = false): Promise<Clo
   const mistralDetails = buildModelTelemetryList('mistral', mistralConfigured, mistralItems);
   const mistralSum = summarizeProviderCooldown(mistralDetails, mistralConfigured);
 
-  const githubConfigured = Boolean(process.env.GITHUB_MODELS_TOKEN);
+  const githubConfigured = Boolean(extKeys.github);
   const githubItems = CURATED_GITHUB_MODELS.map((id) => ({
     model: id,
     family: detectModelFamily(id),

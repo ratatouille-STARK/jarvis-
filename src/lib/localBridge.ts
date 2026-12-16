@@ -47,6 +47,26 @@ function buildCandidateAgentUrls(preferredUrl?: string): string[] {
   return out;
 }
 
+let extensionRelayDetected = false;
+let extensionListenerAttached = false;
+
+function ensureExtensionRelayListener() {
+  if (typeof window === 'undefined' || extensionListenerAttached) return;
+  extensionListenerAttached = true;
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    const msg = event.data as Record<string, unknown> | null;
+    if (msg && msg.source === 'jarvis-extension-relay') {
+      extensionRelayDetected = true;
+    }
+  });
+  try {
+    window.postMessage({ source: 'jarvis-cockpit', type: 'JARVIS_RELAY_PING' }, '*');
+  } catch {
+    // Ignora
+  }
+}
+
 export async function requestViaChromeExtensionRelay(
   url: string,
   init: {
@@ -65,9 +85,10 @@ export async function requestViaChromeExtensionRelay(
   if (typeof window === 'undefined') {
     return { ok: false, status: 0, data: {}, error: 'Sem ambiente window' };
   }
+  ensureExtensionRelayListener();
 
   const requestId = `jrelay_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const timeoutMs = init.timeoutMs ?? 850;
+  const timeoutMs = init.timeoutMs ?? (extensionRelayDetected ? 2400 : 450);
 
   return new Promise((resolve) => {
     let settled = false;
@@ -93,6 +114,7 @@ export async function requestViaChromeExtensionRelay(
       if (event.source !== window) return;
       const msg = event.data as Record<string, unknown> | null;
       if (!msg || msg.source !== 'jarvis-extension-relay' || msg.requestId !== requestId) return;
+      extensionRelayDetected = true;
       finish({
         ok: Boolean(msg.ok),
         status: Number(msg.status || 0),
@@ -172,7 +194,7 @@ async function agentFetchJson(
       method: init.method,
       headers: init.headers,
       body: init.body,
-      timeoutMs: 1200,
+      timeoutMs: extensionRelayDetected ? Math.max(1800, timeout) : 550,
     });
     if (relay.status > 0 || relay.ok) {
       return {
@@ -210,9 +232,12 @@ export interface HealthProbeResult {
   resolvedUrl?: string;
 }
 
-export async function probeLocalAgentHealth(agentUrl: string): Promise<HealthProbeResult> {
+export async function probeLocalAgentHealth(
+  agentUrl: string,
+  timeoutMs = 1300
+): Promise<HealthProbeResult> {
   const cleanUrl = agentUrl.replace(/\/+$/, '');
-  const res = await agentFetchJson(`${cleanUrl}/health`, { method: 'GET', timeoutMs: 1800 });
+  const res = await agentFetchJson(`${cleanUrl}/health`, { method: 'GET', timeoutMs });
   if (res.status === 0) {
     return { ok: false, error: res.networkError || 'Sem resposta TCP/CORS' };
   }
@@ -246,15 +271,40 @@ export async function discoverLocalAgentUrl(preferredUrl?: string): Promise<{
   health: HealthProbeResult;
 } | null> {
   const candidates = buildCandidateAgentUrls(preferredUrl);
-  for (const candidate of candidates) {
-    const health = await probeLocalAgentHealth(candidate);
-    if (health.ok || health.status === 401) {
+  // Tenta URL preferencial primeiro com timeout enxuto se ja conhecida; se falhar, varre 8765..8770 em paralelo
+  if (preferredUrl && candidates[0]) {
+    const firstHealth = await probeLocalAgentHealth(candidates[0], 900);
+    if (firstHealth.ok) {
       return {
-        url: health.resolvedUrl || candidate,
-        health,
+        url: firstHealth.resolvedUrl || candidates[0],
+        health: firstHealth,
       };
     }
   }
+
+  const results = await Promise.all(
+    candidates.map(async (candidate) => ({
+      candidate,
+      health: await probeLocalAgentHealth(candidate, 1200),
+    }))
+  );
+
+  const healthy = results.find((r) => r.health.ok);
+  if (healthy) {
+    return {
+      url: healthy.health.resolvedUrl || healthy.candidate,
+      health: healthy.health,
+    };
+  }
+
+  const legacy401 = results.find((r) => r.health.status === 401);
+  if (legacy401) {
+    return {
+      url: legacy401.health.resolvedUrl || legacy401.candidate,
+      health: legacy401.health,
+    };
+  }
+
   return null;
 }
 
@@ -543,11 +593,14 @@ export async function claimLocalAgentPair(
   viaExtension?: boolean;
   error?: string;
 }> {
-  const candidates = buildCandidateAgentUrls(agentUrl);
-  let lastError = 'Agente local offline ou bloqueado nas portas 8765..8770.';
+  const discovered = await discoverLocalAgentUrl(agentUrl);
+  const prioritized = buildCandidateAgentUrls(discovered?.url || agentUrl);
+  const candidates = discovered?.health.ok
+    ? prioritized.slice(0, 2)
+    : prioritized;
 
-  for (const base of candidates) {
-    const res = await agentFetchJson(`${base}/pair/claim`, {
+  const tryClaimOne = async (base: string) =>
+    agentFetchJson(`${base}/pair/claim`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -556,24 +609,50 @@ export async function claimLocalAgentPair(
         client: 'jarvis-cockpit',
         ...(cockpitUrl ? { cockpitUrl } : {}),
       }),
-      timeoutMs: 2200,
+      timeoutMs: 2000,
     });
-    if (res.status === 0) continue;
 
-    if (!res.ok || !res.data.ok || !res.data.token) {
+  let lastError = 'Agente local offline ou bloqueado nas portas 8765..8770.';
+
+  if (discovered?.health.ok) {
+    for (const base of candidates) {
+      const res = await tryClaimOne(base);
+      if (res.status === 0) continue;
+      if (res.ok && res.data.ok && res.data.token) {
+        return {
+          ok: true,
+          token: String(res.data.token).trim(),
+          url: res.data.url ? String(res.data.url).trim() : res.resolvedUrl || base,
+          viaExtension: res.viaExtension,
+        };
+      }
       lastError = res.data.error ? String(res.data.error) : `HTTP ${res.status}`;
       if (res.status === 403 || res.status === 401) {
         return { ok: false, error: lastError };
       }
-      continue;
     }
-
-    return {
-      ok: true,
-      token: String(res.data.token).trim(),
-      url: res.data.url ? String(res.data.url).trim() : res.resolvedUrl || base,
-      viaExtension: res.viaExtension,
-    };
+  } else {
+    const settled = await Promise.all(
+      candidates.map(async (base) => ({
+        base,
+        res: await tryClaimOne(base),
+      }))
+    );
+    const success = settled.find((s) => s.res.ok && s.res.data.ok && s.res.data.token);
+    if (success) {
+      return {
+        ok: true,
+        token: String(success.res.data.token).trim(),
+        url: success.res.data.url
+          ? String(success.res.data.url).trim()
+          : success.res.resolvedUrl || success.base,
+        viaExtension: success.res.viaExtension,
+      };
+    }
+    const authErr = settled.find((s) => s.res.status === 403 || s.res.status === 401);
+    if (authErr) {
+      lastError = authErr.res.data.error ? String(authErr.res.data.error) : `HTTP ${authErr.res.status}`;
+    }
   }
 
   return { ok: false, error: lastError };

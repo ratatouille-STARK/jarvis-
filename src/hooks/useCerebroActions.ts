@@ -487,14 +487,18 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       const data = (await res.json()) as {
         ok?: boolean;
         tasksExecuted?: number;
+        evolutionProposalsCreated?: number;
         evolutionProposalsAdded?: number;
+        sectorProposalsCreated?: number;
         error?: string;
       };
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Não foi possível executar o ciclo agendado.');
       }
+      const createdProposals = data.evolutionProposalsCreated ?? data.evolutionProposalsAdded ?? 0;
+      const createdSectors = data.sectorProposalsCreated ?? 0;
       setUiNotice(
-        `Ciclo em nuvem concluído: ${data.tasksExecuted || 0} tarefa(s) executada(s), ${data.evolutionProposalsAdded || 0} proposta(s) nova(s).`
+        `Ciclo em nuvem concluído: ${data.tasksExecuted || 0} tarefa(s) executada(s), ${createdProposals} proposta(s) nova(s)${createdSectors > 0 ? ` e ${createdSectors} setor(es) sugerido(s)` : ''}.`
       );
       const currentUid = latestContextRef.current.userUid;
       if (currentUid) {
