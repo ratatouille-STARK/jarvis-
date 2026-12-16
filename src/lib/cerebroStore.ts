@@ -16,9 +16,11 @@ import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import type {
   AuditEntry,
+  BackgroundJob,
   CerebroMemory,
   CognitiveMode,
   ConversationEpisode,
+  CustomEvolutionSector,
   EvolutionProposal,
   HuntThrottleLevel,
   JarvisReminder,
@@ -27,7 +29,10 @@ import type {
   OpenRoutingPriority,
   PersonalityMode,
   PreferredOpenFamily,
+  ProjectWorkspace,
   ReminderStatus,
+  ScheduledTask,
+  ScheduledTaskType,
   SkillDomain,
   SpecialistDomain,
   UserProfile,
@@ -130,11 +135,19 @@ function keywordOverlapScore(queryText: string, docText: string, bonusText = '')
   return Math.min(1, weightedHits / Math.max(tokens.length, 2));
 }
 
+function matchesWorkspaceScope(itemWorkspaceId: string | undefined, activeWorkspaceId: string): boolean {
+  const itemScope = (itemWorkspaceId || 'global').trim() || 'global';
+  const activeScope = (activeWorkspaceId || 'global').trim() || 'global';
+  // Memória global sempre é incluída; itens de projeto específico entram quando o workspace ativo corresponder
+  return itemScope === 'global' || itemScope === activeScope;
+}
+
 export async function retrieveRelevantRecall(
   queryText: string,
   memories: CerebroMemory[],
   episodes: ConversationEpisode[],
-  skills: ValidatedSkill[] = []
+  skills: ValidatedSkill[] = [],
+  activeWorkspaceId = 'global'
 ): Promise<{
   memoriesSummary: string;
   recallContext: string;
@@ -143,7 +156,11 @@ export async function retrieveRelevantRecall(
   const cleanQuery = queryText.trim();
   const queryVec = cleanQuery.length >= 4 ? await computeEmbeddingSafe(cleanQuery) : [];
 
-  const rankedMemories = memories
+  const scopedMemories = memories.filter((m) => matchesWorkspaceScope(m.workspaceId, activeWorkspaceId));
+  const scopedEpisodes = episodes.filter((ep) => matchesWorkspaceScope(ep.workspaceId, activeWorkspaceId));
+  const scopedSkills = skills.filter((sk) => matchesWorkspaceScope(sk.workspaceId, activeWorkspaceId));
+
+  const rankedMemories = scopedMemories
     .map((m) => {
       const vecScore =
         queryVec.length > 0 && Array.isArray(m.embedding)
@@ -156,7 +173,8 @@ export async function retrieveRelevantRecall(
             `${m.title} ${m.aliases || ''}`
           )
         : 0;
-      return { item: m, score: vecScore * 0.62 + kwScore * 0.38 };
+      const scopeBoost = m.workspaceId && m.workspaceId === activeWorkspaceId && activeWorkspaceId !== 'global' ? 0.08 : 0;
+      return { item: m, score: vecScore * 0.62 + kwScore * 0.38 + scopeBoost };
     })
     .sort((a, b) => b.score - a.score)
     .slice(0, 18);
@@ -164,11 +182,11 @@ export async function retrieveRelevantRecall(
   const memoriesSummary = rankedMemories
     .map(
       ({ item }) =>
-        `- [${item.category}] ${item.title}${item.aliases ? ` (apelidos: ${item.aliases})` : ''}: ${item.content}${item.sourceUrl ? ` (Fonte: ${item.sourceUrl})` : ''}`
+        `- [${item.category}${item.workspaceId && item.workspaceId !== 'global' ? ` · ${item.workspaceId}` : ''}] ${item.title}${item.aliases ? ` (apelidos: ${item.aliases})` : ''}: ${item.content}${item.sourceUrl ? ` (Fonte: ${item.sourceUrl})` : ''}`
     )
     .join('\n');
 
-  const rankedEpisodes = episodes
+  const rankedEpisodes = scopedEpisodes
     .map((ep) => {
       const vecScore =
         queryVec.length > 0 && Array.isArray(ep.embedding)
@@ -193,7 +211,7 @@ export async function retrieveRelevantRecall(
     )
     .join('\n\n');
 
-  const rankedSkills = skills
+  const rankedSkills = scopedSkills
     .map((sk) => {
       const vecScore =
         queryVec.length > 0 && Array.isArray(sk.embedding)
@@ -226,6 +244,11 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
       const data = snap.data();
       const cyclesRaw = Number(data.defaultMissionCycles);
       const safeCycles = Number.isInteger(cyclesRaw) && cyclesRaw >= 1 && cyclesRaw <= 5 ? cyclesRaw : 3;
+      const ghostStepsRaw = Number(data.ghostPilotMaxSteps);
+      const safeGhostSteps =
+        Number.isInteger(ghostStepsRaw) && ghostStepsRaw >= 1 && ghostStepsRaw <= 15
+          ? ghostStepsRaw
+          : 5;
       return {
         uid: user.uid,
         displayName: String(data.displayName || user.displayName || 'Operador').slice(0, 120),
@@ -244,6 +267,14 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
           typeof data.huntPausedUntilIso === 'string' ? data.huntPausedUntilIso : undefined,
         huntThrottleLevel: (data.huntThrottleLevel as HuntThrottleLevel) || 'normal',
         dailyBriefingEnabled: data.dailyBriefingEnabled !== false,
+        defaultWorkspaceId:
+          typeof data.defaultWorkspaceId === 'string' && data.defaultWorkspaceId.trim()
+            ? data.defaultWorkspaceId.trim().slice(0, 64)
+            : 'global',
+        ghostPilotMaxSteps: safeGhostSteps,
+        disabledModules: Array.isArray(data.disabledModules)
+          ? (data.disabledModules as string[]).slice(0, 30)
+          : [],
       };
     }
 
@@ -263,6 +294,9 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
       huntPausedUntilIso: '',
       huntThrottleLevel: 'normal' as HuntThrottleLevel,
       dailyBriefingEnabled: true,
+      defaultWorkspaceId: 'global',
+      ghostPilotMaxSteps: 5,
+      disabledModules: [] as string[],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -283,6 +317,9 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
       huntPausedUntilIso: '',
       huntThrottleLevel: profilePayload.huntThrottleLevel,
       dailyBriefingEnabled: profilePayload.dailyBriefingEnabled,
+      defaultWorkspaceId: profilePayload.defaultWorkspaceId,
+      ghostPilotMaxSteps: profilePayload.ghostPilotMaxSteps,
+      disabledModules: [],
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -306,6 +343,9 @@ export async function updateUserProfileSettings(
     huntPausedUntilIso?: string;
     huntThrottleLevel?: HuntThrottleLevel;
     dailyBriefingEnabled?: boolean;
+    defaultWorkspaceId?: string;
+    ghostPilotMaxSteps?: number;
+    disabledModules?: string[];
   }
 ): Promise<void> {
   const path = `users/${uid}`;
@@ -344,6 +384,15 @@ export async function updateUserProfileSettings(
   if (updates.dailyBriefingEnabled !== undefined) {
     payload.dailyBriefingEnabled = Boolean(updates.dailyBriefingEnabled);
   }
+  if (updates.defaultWorkspaceId !== undefined) {
+    payload.defaultWorkspaceId = (updates.defaultWorkspaceId.trim() || 'global').slice(0, 64);
+  }
+  if (updates.ghostPilotMaxSteps !== undefined) {
+    payload.ghostPilotMaxSteps = Math.min(15, Math.max(1, Math.round(updates.ghostPilotMaxSteps)));
+  }
+  if (updates.disabledModules !== undefined) {
+    payload.disabledModules = updates.disabledModules.slice(0, 30).map((s) => String(s).slice(0, 64));
+  }
   try {
     await updateDoc(doc(db, 'users', uid), payload);
   } catch (error) {
@@ -369,6 +418,7 @@ export async function loadCerebroMemories(uid: string): Promise<CerebroMemory[]>
         content: String(data.content || ''),
         aliases: typeof data.aliases === 'string' ? data.aliases : undefined,
         sourceUrl: typeof data.sourceUrl === 'string' ? data.sourceUrl : undefined,
+        workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : 'global',
         embedding: Array.isArray(data.embedding) ? (data.embedding as number[]) : undefined,
         createdAt: toIsoString(data.createdAt),
         updatedAt: toIsoString(data.updatedAt),
@@ -387,6 +437,7 @@ export async function saveCerebroMemory(
     content: string;
     aliases?: string;
     sourceUrl?: string;
+    workspaceId?: string;
   }
 ): Promise<CerebroMemory> {
   const memoryId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -394,6 +445,7 @@ export async function saveCerebroMemory(
   const cleanTitle = input.title.trim().slice(0, 120) || 'Memória';
   const cleanContent = input.content.trim().slice(0, 1800) || '';
   const cleanAliases = input.aliases ? input.aliases.trim().slice(0, 240) : '';
+  const cleanWorkspace = (input.workspaceId || 'global').trim().slice(0, 64) || 'global';
   const embedding = await computeEmbeddingSafe(
     `${cleanTitle}\n${cleanAliases ? `${cleanAliases}\n` : ''}${cleanContent}`
   );
@@ -404,6 +456,7 @@ export async function saveCerebroMemory(
       category: input.category,
       title: cleanTitle,
       content: cleanContent,
+      workspaceId: cleanWorkspace,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -425,6 +478,7 @@ export async function saveCerebroMemory(
       content: cleanContent,
       aliases: cleanAliases || undefined,
       sourceUrl: typeof payload.sourceUrl === 'string' ? payload.sourceUrl : undefined,
+      workspaceId: cleanWorkspace,
       embedding: embedding.length > 0 ? embedding : undefined,
       createdAt: now,
       updatedAt: now,
@@ -460,6 +514,7 @@ export async function loadEpisodes(uid: string): Promise<ConversationEpisode[]> 
         summary: String(data.summary || ''),
         transcriptText: String(data.transcriptText || ''),
         turnCount: Number(data.turnCount || 1),
+        workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : 'global',
         embedding: Array.isArray(data.embedding) ? (data.embedding as number[]) : undefined,
         createdAt: toIsoString(data.createdAt),
         updatedAt: toIsoString(data.updatedAt),
@@ -478,6 +533,7 @@ export async function upsertConversationEpisode(
     summary: string;
     transcriptText: string;
     turnCount: number;
+    workspaceId?: string;
     isNew: boolean;
   }
 ): Promise<ConversationEpisode> {
@@ -485,6 +541,7 @@ export async function upsertConversationEpisode(
   const cleanTranscript = input.transcriptText.slice(-16000);
   const cleanSummary = input.summary.slice(0, 600) || 'Diálogo contínuo';
   const cleanLabel = input.sessionLabel.slice(0, 140) || 'Sessão Jarvis';
+  const cleanWorkspace = (input.workspaceId || 'global').trim().slice(0, 64) || 'global';
   const turnCount = Math.max(1, Math.min(500, Math.round(input.turnCount)));
   const embedding = await computeEmbeddingSafe(`${cleanSummary}\n${cleanTranscript.slice(-2400)}`);
 
@@ -497,6 +554,7 @@ export async function upsertConversationEpisode(
         summary: cleanSummary,
         transcriptText: cleanTranscript,
         turnCount,
+        workspaceId: cleanWorkspace,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -508,6 +566,7 @@ export async function upsertConversationEpisode(
         summary: cleanSummary,
         transcriptText: cleanTranscript,
         turnCount,
+        workspaceId: cleanWorkspace,
         updatedAt: serverTimestamp(),
       };
       if (embedding.length > 0) payload.embedding = embedding;
@@ -520,6 +579,7 @@ export async function upsertConversationEpisode(
       summary: cleanSummary,
       transcriptText: cleanTranscript,
       turnCount,
+      workspaceId: cleanWorkspace,
       embedding: embedding.length > 0 ? embedding : undefined,
       createdAt: now,
       updatedAt: now,
@@ -556,6 +616,7 @@ export async function loadSkills(uid: string): Promise<ValidatedSkill[]> {
         summary: String(data.summary || ''),
         validatedScript: String(data.validatedScript || ''),
         usageCount: Number(data.usageCount || 1),
+        workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : 'global',
         embedding: Array.isArray(data.embedding) ? (data.embedding as number[]) : undefined,
         createdAt: toIsoString(data.createdAt),
         updatedAt: toIsoString(data.updatedAt),
@@ -573,6 +634,7 @@ export async function saveValidatedSkill(
     domain: SkillDomain;
     summary: string;
     validatedScript: string;
+    workspaceId?: string;
   }
 ): Promise<ValidatedSkill> {
   const skillId = `sk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -580,6 +642,7 @@ export async function saveValidatedSkill(
   const cleanTitle = input.title.trim().slice(0, 120) || 'Skill Validada';
   const cleanSummary = input.summary.trim().slice(0, 600) || 'Solução validada';
   const cleanScript = input.validatedScript.trim().slice(0, 6000) || '';
+  const cleanWorkspace = (input.workspaceId || 'global').trim().slice(0, 64) || 'global';
   const embedding = await computeEmbeddingSafe(`${cleanTitle}\n${cleanSummary}`);
 
   try {
@@ -590,6 +653,7 @@ export async function saveValidatedSkill(
       summary: cleanSummary,
       validatedScript: cleanScript,
       usageCount: 1,
+      workspaceId: cleanWorkspace,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -605,6 +669,7 @@ export async function saveValidatedSkill(
       summary: cleanSummary,
       validatedScript: cleanScript,
       usageCount: 1,
+      workspaceId: cleanWorkspace,
       embedding: embedding.length > 0 ? embedding : undefined,
       createdAt: now,
       updatedAt: now,
@@ -1151,6 +1216,345 @@ export async function deleteReminder(uid: string, reminderId: string): Promise<v
     await deleteDoc(doc(db, 'users', uid, 'reminders', reminderId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------- Workspaces do Cérebro (Global + Projetos Isolados) ----------
+
+export async function loadWorkspaces(uid: string): Promise<ProjectWorkspace[]> {
+  const path = `users/${uid}/workspaces`;
+  try {
+    const q = query(collection(db, 'users', uid, 'workspaces'), orderBy('updatedAt', 'desc'), limit(24));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        slug: String(data.slug || d.id),
+        name: String(data.name || 'Projeto'),
+        description: typeof data.description === 'string' ? data.description : undefined,
+        isDefault: Boolean(data.isDefault),
+        createdAt: toIsoString(data.createdAt),
+        updatedAt: toIsoString(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createWorkspace(
+  uid: string,
+  input: { name: string; description?: string; isDefault?: boolean }
+): Promise<ProjectWorkspace> {
+  const cleanName = input.name.trim().slice(0, 80) || 'Novo Projeto';
+  const slugBase = cleanName
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  const slug = slugBase || `projeto-${Date.now().toString(36)}`;
+  const wsId = `ws_${slug}_${Date.now().toString(36).slice(-4)}`.slice(0, 64);
+  const path = `users/${uid}/workspaces/${wsId}`;
+  const cleanDesc = (input.description || '').trim().slice(0, 400);
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'workspaces', wsId), {
+      ownerId: uid,
+      slug,
+      name: cleanName,
+      description: cleanDesc,
+      isDefault: Boolean(input.isDefault),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const now = new Date().toISOString();
+    return {
+      id: wsId,
+      slug,
+      name: cleanName,
+      description: cleanDesc || undefined,
+      isDefault: Boolean(input.isDefault),
+      createdAt: now,
+      updatedAt: now,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteWorkspace(uid: string, workspaceId: string): Promise<void> {
+  const path = `users/${uid}/workspaces/${workspaceId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'workspaces', workspaceId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------- Tarefas Agendadas Persistentes (Firestore + Cloud Scheduler) ----------
+
+export async function loadScheduledTasks(uid: string): Promise<ScheduledTask[]> {
+  const path = `users/${uid}/scheduledTasks`;
+  try {
+    const q = query(collection(db, 'users', uid, 'scheduledTasks'), orderBy('updatedAt', 'desc'), limit(25));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        title: String(data.title || 'Tarefa agendada'),
+        taskType: (data.taskType as ScheduledTaskType) || 'research',
+        promptOrQuery: String(data.promptOrQuery || ''),
+        intervalMinutes: Number(data.intervalMinutes || 240),
+        nextRunAtIso: String(data.nextRunAtIso || new Date().toISOString()),
+        lastRunAtIso: typeof data.lastRunAtIso === 'string' && data.lastRunAtIso ? data.lastRunAtIso : undefined,
+        lastResultSummary: typeof data.lastResultSummary === 'string' && data.lastResultSummary ? data.lastResultSummary : undefined,
+        lastError: typeof data.lastError === 'string' && data.lastError ? data.lastError : undefined,
+        enabled: Boolean(data.enabled),
+        status: (data.status as ScheduledTask['status']) || 'idle',
+        workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : 'global',
+        createdAt: toIsoString(data.createdAt),
+        updatedAt: toIsoString(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createScheduledTask(
+  uid: string,
+  input: {
+    title: string;
+    taskType: ScheduledTaskType;
+    promptOrQuery: string;
+    intervalMinutes: number;
+    workspaceId?: string;
+  }
+): Promise<ScheduledTask> {
+  const taskId = `sch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const path = `users/${uid}/scheduledTasks/${taskId}`;
+  const cleanTitle = input.title.trim().slice(0, 140) || 'Pesquisa periódica';
+  const cleanPrompt = input.promptOrQuery.trim().slice(0, 1200) || cleanTitle;
+  const intervalMinutes = Math.max(15, Math.min(10080, Math.round(Number(input.intervalMinutes) || 240)));
+  const nextRunAtIso = new Date().toISOString();
+  const cleanWorkspace = (input.workspaceId || 'global').trim().slice(0, 64) || 'global';
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'scheduledTasks', taskId), {
+      ownerId: uid,
+      title: cleanTitle,
+      taskType: input.taskType,
+      promptOrQuery: cleanPrompt,
+      intervalMinutes,
+      nextRunAtIso,
+      enabled: true,
+      status: 'idle',
+      workspaceId: cleanWorkspace,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const now = new Date().toISOString();
+    return {
+      id: taskId,
+      title: cleanTitle,
+      taskType: input.taskType,
+      promptOrQuery: cleanPrompt,
+      intervalMinutes,
+      nextRunAtIso,
+      enabled: true,
+      status: 'idle',
+      workspaceId: cleanWorkspace,
+      createdAt: now,
+      updatedAt: now,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function toggleScheduledTaskEnabled(
+  uid: string,
+  task: ScheduledTask,
+  enabled: boolean
+): Promise<void> {
+  const path = `users/${uid}/scheduledTasks/${task.id}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'scheduledTasks', task.id), {
+      title: task.title.slice(0, 140),
+      taskType: task.taskType,
+      promptOrQuery: task.promptOrQuery.slice(0, 1200),
+      intervalMinutes: task.intervalMinutes,
+      nextRunAtIso: task.nextRunAtIso,
+      enabled,
+      status: task.status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteScheduledTask(uid: string, taskId: string): Promise<void> {
+  const path = `users/${uid}/scheduledTasks/${taskId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'scheduledTasks', taskId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------- Background Jobs Persistidos no Firestore ----------
+
+export async function loadBackgroundJobsFirestore(uid: string): Promise<BackgroundJob[]> {
+  const path = `users/${uid}/backgroundJobs`;
+  try {
+    const q = query(collection(db, 'users', uid, 'backgroundJobs'), orderBy('updatedAt', 'desc'), limit(20));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: String(data.jobId || d.id),
+        kind: (data.kind as BackgroundJob['kind']) || 'chat_heavy',
+        title: String(data.title || 'Tarefa em segundo plano'),
+        status: (data.status as BackgroundJob['status']) || 'completed',
+        progressPct: Number(data.progressPct ?? 100),
+        statusText: String(data.statusText || ''),
+        resultReply: typeof data.resultReply === 'string' ? data.resultReply : undefined,
+        providerLabel: typeof data.providerLabel === 'string' ? data.providerLabel : undefined,
+        error: typeof data.error === 'string' ? data.error : undefined,
+        createdAt: toIsoString(data.createdAt),
+        updatedAt: toIsoString(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function upsertBackgroundJobFirestore(uid: string, job: BackgroundJob): Promise<void> {
+  const safeId = job.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+  const path = `users/${uid}/backgroundJobs/${safeId}`;
+  try {
+    const ref = doc(db, 'users', uid, 'backgroundJobs', safeId);
+    const snap = await getDoc(ref);
+    const basePayload: Record<string, unknown> = {
+      status: job.status,
+      progressPct: Math.max(0, Math.min(100, Math.round(job.progressPct))),
+      statusText: String(job.statusText || '').slice(0, 200),
+      updatedAt: serverTimestamp(),
+    };
+    if (job.resultReply) basePayload.resultReply = job.resultReply.slice(0, 24000);
+    if (job.providerLabel) basePayload.providerLabel = job.providerLabel.slice(0, 120);
+    if (job.error) basePayload.error = job.error.slice(0, 500);
+
+    if (snap.exists()) {
+      await updateDoc(ref, basePayload);
+    } else {
+      await setDoc(ref, {
+        ...basePayload,
+        ownerId: uid,
+        jobId: safeId,
+        kind: job.kind,
+        title: String(job.title || 'Tarefa').slice(0, 140),
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Sincronização em melhor esforço quando cliente autenticado; erros críticos aparecem no banner Cloud Worker
+  }
+}
+
+// ---------- Setores Customizados do Radar de Evolução ----------
+
+export async function loadEvolutionSectors(uid: string): Promise<CustomEvolutionSector[]> {
+  const path = `users/${uid}/evolutionSectors`;
+  try {
+    const q = query(collection(db, 'users', uid, 'evolutionSectors'), orderBy('updatedAt', 'desc'), limit(25));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        sectorKey: String(data.sectorKey || d.id),
+        sectorLabel: String(data.sectorLabel || 'Novo Setor'),
+        queries: Array.isArray(data.queries) ? (data.queries as string[]) : [],
+        improvementNote: String(data.improvementNote || ''),
+        status: (data.status as CustomEvolutionSector['status']) || 'pending',
+        proposedBy: (data.proposedBy as CustomEvolutionSector['proposedBy']) || 'jarvis_radar',
+        lastScannedAtIso: typeof data.lastScannedAtIso === 'string' ? data.lastScannedAtIso : undefined,
+        createdAt: toIsoString(data.createdAt),
+        updatedAt: toIsoString(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveEvolutionSector(
+  uid: string,
+  input: {
+    sectorKey: string;
+    sectorLabel: string;
+    queries: string[];
+    improvementNote: string;
+    proposedBy: 'jarvis_radar' | 'user';
+    status?: 'pending' | 'approved';
+  }
+): Promise<CustomEvolutionSector> {
+  const secId = `sec_${input.sectorKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)}_${Date.now().toString(36).slice(-4)}`;
+  const path = `users/${uid}/evolutionSectors/${secId}`;
+  const cleanQueries = input.queries.slice(0, 6).map((q) => q.trim().slice(0, 200)).filter(Boolean);
+  const status = input.status || 'pending';
+  try {
+    await setDoc(doc(db, 'users', uid, 'evolutionSectors', secId), {
+      ownerId: uid,
+      sectorKey: input.sectorKey.slice(0, 64),
+      sectorLabel: input.sectorLabel.slice(0, 140),
+      queries: cleanQueries.length > 0 ? cleanQueries : [input.sectorLabel.slice(0, 120)],
+      improvementNote: input.improvementNote.slice(0, 500),
+      status,
+      proposedBy: input.proposedBy,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const now = new Date().toISOString();
+    return {
+      id: secId,
+      sectorKey: input.sectorKey.slice(0, 64),
+      sectorLabel: input.sectorLabel.slice(0, 140),
+      queries: cleanQueries,
+      improvementNote: input.improvementNote.slice(0, 500),
+      status,
+      proposedBy: input.proposedBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateEvolutionSectorStatus(
+  uid: string,
+  sector: CustomEvolutionSector,
+  status: 'approved' | 'rejected'
+): Promise<void> {
+  const path = `users/${uid}/evolutionSectors/${sector.id}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'evolutionSectors', sector.id), {
+      sectorLabel: sector.sectorLabel,
+      queries: sector.queries,
+      improvementNote: sector.improvementNote,
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

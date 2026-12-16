@@ -20,7 +20,8 @@ export type EvolutionSector =
   | 'shopping_research'
   | 'media_video'
   | 'architecture_code'
-  | 'windows_browser';
+  | 'windows_browser'
+  | (string & {});
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'executed' | 'failed';
 
@@ -351,10 +352,30 @@ export interface PermissionPolicy {
   confirmMcpTools: boolean;
 }
 
+export interface AgentDiagnosticStage {
+  status: 'ok' | 'warn' | 'fail';
+  detail: string;
+}
+
+export interface AgentConnectionDiagnostics {
+  processPid: AgentDiagnosticStage;
+  tcpPort: AgentDiagnosticStage;
+  healthCheck: AgentDiagnosticStage;
+  statusAuth: AgentDiagnosticStage;
+  corsPna: AgentDiagnosticStage;
+  dadosSync: AgentDiagnosticStage;
+}
+
 export interface LocalAgentStatus {
   connected: boolean;
   url: string;
   version?: string;
+  pid?: number;
+  port?: number;
+  dirHash?: string;
+  viaExtension?: boolean;
+  dadosSyncReady?: boolean;
+  diagnostics?: AgentConnectionDiagnostics;
   platform?: string;
   hostname?: string;
   username?: string;
@@ -438,6 +459,7 @@ export interface CerebroMemory {
   content: string;
   aliases?: string;
   sourceUrl?: string;
+  workspaceId?: string;
   embedding?: number[];
   createdAt: string;
   updatedAt: string;
@@ -449,6 +471,7 @@ export interface ConversationEpisode {
   summary: string;
   transcriptText: string;
   turnCount: number;
+  workspaceId?: string;
   embedding?: number[];
   createdAt: string;
   updatedAt: string;
@@ -461,6 +484,7 @@ export interface ValidatedSkill {
   summary: string;
   validatedScript: string;
   usageCount: number;
+  workspaceId?: string;
   embedding?: number[];
   createdAt: string;
   updatedAt: string;
@@ -571,6 +595,59 @@ export interface JarvisReminder {
 
 export type HuntThrottleLevel = 'normal' | 'reduced' | 'paused';
 
+export interface ProjectWorkspace {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ScheduledTaskType = 'research' | 'evolution_scan' | 'briefing' | 'custom_prompt';
+
+export interface ScheduledTask {
+  id: string;
+  title: string;
+  taskType: ScheduledTaskType;
+  promptOrQuery: string;
+  intervalMinutes: number;
+  nextRunAtIso: string;
+  lastRunAtIso?: string;
+  lastResultSummary?: string;
+  lastError?: string;
+  enabled: boolean;
+  status: 'idle' | 'running' | 'completed' | 'error';
+  workspaceId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomEvolutionSector {
+  id: string;
+  sectorKey: string;
+  sectorLabel: string;
+  queries: string[];
+  improvementNote: string;
+  status: 'pending' | 'approved' | 'rejected';
+  proposedBy: 'jarvis_radar' | 'user';
+  lastScannedAtIso?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CloudWorkerStatus {
+  adminInitialized: boolean;
+  firestoreReachable: boolean;
+  iamGranted: boolean;
+  schedulerSecretConfigured: boolean;
+  offlineAutomationReady: boolean;
+  lastTickAt?: string;
+  lastTickError?: string;
+  diagnosticMessage: string;
+}
+
 export interface UserProfile {
   uid: string;
   displayName: string;
@@ -587,4 +664,7 @@ export interface UserProfile {
   huntPausedUntilIso?: string;
   huntThrottleLevel?: HuntThrottleLevel;
   dailyBriefingEnabled?: boolean;
+  defaultWorkspaceId?: string;
+  ghostPilotMaxSteps?: number;
+  disabledModules?: string[];
 }

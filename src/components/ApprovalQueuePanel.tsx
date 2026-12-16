@@ -17,6 +17,7 @@ import {
   Play,
   ShieldAlert,
   Sparkles,
+  Square,
   Terminal,
   X,
 } from 'lucide-react';
@@ -24,6 +25,7 @@ import { CopyableBlockCard, InlineCopyButton } from './CopyableBlockCard';
 import type {
   ActionCategory,
   AutonomousMission,
+  CustomEvolutionSector,
   EvolutionProposal,
   MissionStepStatus,
   ProposedAction,
@@ -35,12 +37,16 @@ interface ApprovalQueuePanelProps {
   actions: ProposedAction[];
   missions: AutonomousMission[];
   evolutionProposals?: EvolutionProposal[];
+  evolutionSectors?: CustomEvolutionSector[];
   agentConnected: boolean;
   browserFolderName: string | null;
   executingId: string | null;
   runningMissionId: string | null;
   visualTheme: VisualTheme;
   defaultMissionCycles: number;
+  ghostPilotMaxSteps?: number;
+  ghostLoopRunning?: boolean;
+  ghostLoopProgress?: { step: number; maxSteps: number; lastAction?: string } | null;
   onApprove: (action: ProposedAction) => void;
   onDeny: (action: ProposedAction) => void;
   onStartMission: (mission: AutonomousMission, maxCycles: number) => void;
@@ -49,9 +55,14 @@ interface ApprovalQueuePanelProps {
   onOpenBlenderGui: (mission: AutonomousMission) => void;
   onOpenAgentSetup: () => void;
   onLocateOnScreenshot?: (screenshotDataUrl: string, goal: string) => Promise<void>;
+  onStartChainedGhostPilot?: (goal: string, maxSteps?: number) => Promise<void>;
+  onStopChainedGhostPilot?: () => void;
+  onChangeGhostPilotMaxSteps?: (maxSteps: number) => void;
   onCropScreenshot?: () => void;
   onApproveEvolution?: (proposal: EvolutionProposal) => void;
   onRejectEvolution?: (proposal: EvolutionProposal) => void;
+  onApproveEvolutionSector?: (sector: CustomEvolutionSector) => void;
+  onRejectEvolutionSector?: (sector: CustomEvolutionSector) => void;
 }
 
 const CATEGORY_META: Record<
@@ -96,11 +107,15 @@ export function ApprovalQueuePanel({
   actions,
   missions,
   evolutionProposals = [],
+  evolutionSectors = [],
   agentConnected,
   browserFolderName,
   executingId,
   runningMissionId,
   defaultMissionCycles,
+  ghostPilotMaxSteps = 5,
+  ghostLoopRunning = false,
+  ghostLoopProgress = null,
   onApprove,
   onDeny,
   onStartMission,
@@ -109,22 +124,31 @@ export function ApprovalQueuePanel({
   onOpenBlenderGui,
   onOpenAgentSetup,
   onLocateOnScreenshot,
+  onStartChainedGhostPilot,
+  onStopChainedGhostPilot,
+  onChangeGhostPilotMaxSteps,
   onCropScreenshot,
   onApproveEvolution,
   onRejectEvolution,
+  onApproveEvolutionSector,
+  onRejectEvolutionSector,
 }: ApprovalQueuePanelProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [visionGoal, setVisionGoal] = useState('');
+  const [chainedGoal, setChainedGoal] = useState('');
   const [locating, setLocating] = useState(false);
   const [missionCycleOverrides, setMissionCycleOverrides] = useState<Record<string, number>>({});
+  const [pendingStdioProposal, setPendingStdioProposal] = useState<EvolutionProposal | null>(null);
 
   const pending = actions.filter((a) => a.status === 'pending');
   const pendingEvolutions = evolutionProposals.filter((e) => e.status === 'pending');
+  const pendingSectors = evolutionSectors.filter((s) => s.status === 'pending');
   const activeMissions = missions.filter((m) => m.status !== 'denied').slice(0, 6);
   const pendingMissionsCount = missions.filter(
     (m) => m.status === 'awaiting_concession' || m.status === 'paused_quota'
   ).length;
-  const totalPendingCount = pending.length + pendingMissionsCount + pendingEvolutions.length;
+  const totalPendingCount =
+    pending.length + pendingMissionsCount + pendingEvolutions.length + pendingSectors.length;
   const history = actions.filter((a) => a.status !== 'pending').slice(0, 8);
   const latestScreenshot = actions.find((a) => Boolean(a.screenshotDataUrl))?.screenshotDataUrl;
 
@@ -155,6 +179,23 @@ export function ApprovalQueuePanel({
     }
   };
 
+  const handleChainedSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chainedGoal.trim() || !onStartChainedGhostPilot || ghostLoopRunning) return;
+    const goal = chainedGoal.trim();
+    setChainedGoal('');
+    await onStartChainedGhostPilot(goal, ghostPilotMaxSteps);
+  };
+
+  const handleApproveEvolutionClick = (evo: EvolutionProposal) => {
+    if (!onApproveEvolution) return;
+    if (evo.installMethod === 'local_stdio_mcp') {
+      setPendingStdioProposal(evo);
+      return;
+    }
+    onApproveEvolution(evo);
+  };
+
   return (
     <aside className="flex h-full flex-col bg-[#0D121D]">
       <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
@@ -168,11 +209,81 @@ export function ApprovalQueuePanel({
           </p>
         </div>
         <span className="text-xs font-medium text-slate-400 tabular-nums">
-          {agentConnected ? 'Agente v5.3 ativo' : browserFolderName ? 'Pasta local' : 'Modo painel'}
+          {agentConnected ? 'Agente v6.0 ativo' : browserFolderName ? 'Pasta local' : 'Modo painel'}
         </span>
       </div>
 
       <div className="flex-1 space-y-4 overflow-y-auto p-5">
+        {agentConnected && onStartChainedGhostPilot && (
+          <div className="space-y-3 rounded-xl border border-cyan-500/25 bg-[#131A29] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-100">
+                  Ghost Pilot Encadeado
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-400 tabular-nums">
+                  Loop visual autônomo até {ghostPilotMaxSteps} clique(s) por missão
+                </p>
+              </div>
+              {onChangeGhostPilotMaxSteps && (
+                <select
+                  aria-label="Limite de cliques do Ghost Pilot"
+                  value={ghostPilotMaxSteps}
+                  disabled={ghostLoopRunning}
+                  onChange={(e) => onChangeGhostPilotMaxSteps(Number(e.target.value))}
+                  className="rounded-lg border border-white/[0.08] bg-[#0D121D] px-2 py-1 text-[11px] text-slate-200 tabular-nums focus:outline-none"
+                >
+                  {[1, 2, 3, 5, 8, 10, 15].map((n) => (
+                    <option key={n} value={n}>
+                      Máx {n} {n === 1 ? 'clique' : 'cliques'}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {ghostLoopRunning ? (
+              <div className="space-y-2.5 rounded-lg border border-rose-500/40 bg-rose-950/25 p-3">
+                <div className="flex items-center justify-between gap-2 text-xs text-rose-200 tabular-nums">
+                  <span className="font-semibold">
+                    Executando passo {ghostLoopProgress?.step || 1}/{ghostLoopProgress?.maxSteps || ghostPilotMaxSteps}
+                  </span>
+                  <span>Em andamento</span>
+                </div>
+                {ghostLoopProgress?.lastAction && (
+                  <p className="text-[11px] text-slate-300">{ghostLoopProgress.lastAction}</p>
+                )}
+                {onStopChainedGhostPilot && (
+                  <button
+                    type="button"
+                    onClick={onStopChainedGhostPilot}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-rose-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-rose-500 whitespace-nowrap"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    Parar Ghost Pilot Agora
+                  </button>
+                )}
+              </div>
+            ) : (
+              <form onSubmit={handleChainedSubmit} className="flex gap-2">
+                <input
+                  type="text"
+                  value={chainedGoal}
+                  onChange={(e) => setChainedGoal(e.target.value)}
+                  placeholder="Objetivo contínuo: Ex: abrir vídeo e pular anúncio"
+                  className="flex-1 rounded-lg border border-white/[0.08] bg-[#0D121D] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!chainedGoal.trim()}
+                  className="rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-400 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  Executar
+                </button>
+              </form>
+            )}
+          </div>
+        )}
         {latestScreenshot && (
           <div className="rounded-xl border border-white/[0.07] bg-[#131A29] p-4">
             <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-200">
@@ -281,13 +392,15 @@ export function ApprovalQueuePanel({
                     <button
                       type="button"
                       disabled={evo.compatibility8Gb === 'heavy_blocked'}
-                      onClick={() => onApproveEvolution(evo)}
+                      onClick={() => handleApproveEvolutionClick(evo)}
                       className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-45 whitespace-nowrap ${primaryBtnClass}`}
                     >
                       <Check className="h-3.5 w-3.5" />
                       {evo.installMethod === 'reference_only'
                         ? 'Aprovar Referência'
-                        : 'Autorizar & Conectar'}
+                        : evo.installMethod === 'local_stdio_mcp'
+                          ? 'Revisar Comando Local'
+                          : 'Autorizar & Conectar'}
                     </button>
                   )}
                   {onRejectEvolution && (
@@ -298,6 +411,55 @@ export function ApprovalQueuePanel({
                     >
                       <X className="h-3.5 w-3.5" />
                       Rejeitar
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {pendingSectors.length > 0 && (
+          <div className="space-y-3">
+            <h3 className="text-xs font-semibold text-slate-400">
+              Novos Setores Sugeridos para o Radar
+            </h3>
+            {pendingSectors.map((sec) => (
+              <div
+                key={sec.id}
+                className="space-y-2.5 rounded-xl border border-amber-500/25 bg-[#131A29] p-4"
+              >
+                <div>
+                  <div className="text-[11px] text-amber-300">
+                    Proposto por {sec.proposedBy === 'jarvis_radar' ? 'Radar Jarvis' : 'Você'}
+                  </div>
+                  <h4 className="mt-1 text-sm font-semibold text-slate-100">{sec.sectorLabel}</h4>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                    {sec.improvementNote}
+                  </p>
+                  <p className="mt-1.5 font-mono text-[11px] text-slate-400">
+                    Consultas: {sec.queries.join(' | ')}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {onApproveEvolutionSector && (
+                    <button
+                      type="button"
+                      onClick={() => onApproveEvolutionSector(sec)}
+                      className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${primaryBtnClass}`}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      Incluir Setor
+                    </button>
+                  )}
+                  {onRejectEvolutionSector && (
+                    <button
+                      type="button"
+                      onClick={() => onRejectEvolutionSector(sec)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#0D121D] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.05] whitespace-nowrap"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      Ignorar
                     </button>
                   )}
                 </div>
@@ -462,7 +624,7 @@ export function ApprovalQueuePanel({
 
                       {!agentConnected && (
                         <div className="rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                          Conecte o Agente Local v5.3 para executar a missão sandbox.{' '}
+                          Conecte o Agente Local v6.0 para executar a missão sandbox.{' '}
                           <button
                             type="button"
                             onClick={onOpenAgentSetup}
@@ -533,7 +695,10 @@ export function ApprovalQueuePanel({
           </div>
         )}
 
-        {pending.length === 0 && activeMissions.length === 0 && pendingEvolutions.length === 0 ? (
+        {pending.length === 0 &&
+        activeMissions.length === 0 &&
+        pendingEvolutions.length === 0 &&
+        pendingSectors.length === 0 ? (
           <div className="rounded-xl border border-white/[0.07] bg-[#131A29] p-5">
             <div className="flex items-center gap-2.5 text-slate-200">
               <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0" />
@@ -770,6 +935,88 @@ export function ApprovalQueuePanel({
           </div>
         )}
       </div>
+
+      {pendingStdioProposal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="stdio-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="w-full max-w-md space-y-4 rounded-xl border border-amber-500/40 bg-[#131A29] p-6 text-slate-100">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="stdio-confirm-title" className="font-display text-base font-semibold text-amber-300">
+                  Confirmar Execução Local (Stdio MCP)
+                </h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  Segunda etapa obrigatória de segurança antes de rodar comando externo no seu PC.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingStdioProposal(null)}
+                aria-label="Fechar confirmação"
+                className="rounded-lg p-1 text-slate-400 hover:bg-white/[0.06] hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 rounded-lg border border-white/[0.08] bg-[#0D121D] p-3.5 text-xs">
+              <div>
+                <span className="text-slate-400">Repositório / Mantenedor:</span>
+                <div className="mt-0.5 flex items-center gap-1.5 font-mono text-sky-300">
+                  <span>{pendingStdioProposal.repoFullName}</span>
+                  <a
+                    href={pendingStdioProposal.repoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center text-sky-400 hover:text-sky-200"
+                    title="Abrir repositório no GitHub"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              </div>
+
+              <div>
+                <span className="text-slate-400">Comando exato que será executado localmente:</span>
+                <pre className="mt-1 overflow-x-auto rounded border border-white/[0.08] bg-[#080B12] p-2.5 font-mono text-[11px] text-amber-200">
+                  {`${pendingStdioProposal.suggestedEndpointOrCmd || 'npx'} ${(pendingStdioProposal.suggestedArgs || []).join(' ')}`.trim()}
+                </pre>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-amber-200/90">
+                Risco informado: {pendingStdioProposal.realRisks}
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPendingStdioProposal(null)}
+                className="rounded-lg border border-white/[0.1] bg-[#0D121D] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.06] whitespace-nowrap"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const chosen = pendingStdioProposal;
+                  setPendingStdioProposal(null);
+                  if (chosen && onApproveEvolution) {
+                    onApproveEvolution(chosen);
+                  }
+                }}
+                className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+              >
+                Confirmar Comando Local
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

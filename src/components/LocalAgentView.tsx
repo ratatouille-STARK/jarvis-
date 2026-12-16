@@ -100,7 +100,7 @@ export function LocalAgentView({
             Agente Local &amp; Proteção de Hardware
           </h2>
           <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-slate-400">
-            Instale a ponte v5.6.1 multi-conta em até 3 cliques (<code className="font-mono text-slate-200">Conectar-Jarvis.bat</code> + atalho <strong>Jarvis Central</strong>): libera automaticamente qualquer nova conta/domínio do AI Studio, encerra processos antigos travados na porta 8765 e valida a conexão em tempo real.
+            Instale a ponte v6.0.0 multi-conta em até 3 cliques (<code className="font-mono text-slate-200">Conectar-Jarvis.bat</code> + atalho <strong>Jarvis Central</strong>): libera automaticamente qualquer nova conta/domínio do AI Studio, varre portas <code className="font-mono text-slate-200">8765..8770</code>, usa relay MV3 se o Chrome bloquear PNA e sincroniza tudo em <code className="font-mono text-slate-200">dados/</code>.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -112,7 +112,7 @@ export function LocalAgentView({
             className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-4 w-4" />
-            {downloading ? 'Gerando pacote...' : 'Baixar Agente Local (ZIP v5.6.1)'}
+            {downloading ? 'Gerando pacote...' : 'Baixar Agente Local (ZIP v6.0.0)'}
           </button>
         </div>
       </div>
@@ -129,7 +129,7 @@ export function LocalAgentView({
             <li className="flex gap-3">
               <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">01.</span>
               <span className="flex flex-wrap items-center gap-1.5">
-                Clique em <strong>Baixar Agente Local (ZIP v5.6.1)</strong> e extraia para{' '}
+                Clique em <strong>Baixar Agente Local (ZIP v6.0.0)</strong> e extraia para{' '}
                 <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
                   C:\JarvisAgente
                 </code>
@@ -153,12 +153,11 @@ export function LocalAgentView({
             <li className="flex gap-3">
               <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">03.</span>
               <span>
-                Se esta aba já estiver aberta no perfil certo do Chrome, o painel pareia sozinho em{' '}
-                <strong>até 2,5s</strong> (sem abrir outra janela nem gerar Erro 403). Se trocar de conta Google no futuro, basta estar com o novo AI Studio aberto e rodar{' '}
-                <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-emerald-300">
-                  Conectar-Jarvis.bat
-                </code>
-                .
+                Se esta aba já estiver aberta no perfil certo do Chrome, o painel descobre a porta ativa (8765..8770), pareia sozinho e restaura memórias/skills da pasta{' '}
+                <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-amber-300">
+                  dados/
+                </code>{' '}
+                mesmo ao trocar de conta Google.
               </span>
             </li>
           </ol>
@@ -166,10 +165,10 @@ export function LocalAgentView({
           <div className="mt-5 rounded-lg border border-white/[0.06] bg-[#0D121D] p-4">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
               <ShieldCheck className="h-4 w-4 text-emerald-400" />
-              <span>Defesa &amp; Resiliência Multi-Conta v5.6</span>
+              <span>Defesa &amp; Resiliência Multi-Conta v6.0.0</span>
             </div>
             <p className="mt-1.5 font-mono text-[11px] leading-relaxed text-slate-400">
-              Origens dinâmicas *.run.app liberadas p/ token local + detecção de aba ativa (evita 403 em outro perfil) + diagnóstico real /health vs /status + Chrome Bridge MV3.
+              CORS + Private-Network em todas as respostas + fallback automático de portas 8765..8770 + relay Extensão Chrome MV3 + sync automático em C:\JarvisAgente\dados\.
             </p>
           </div>
         </section>
@@ -260,7 +259,7 @@ export function LocalAgentView({
               className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2.5 text-xs font-semibold text-sky-300 transition-colors hover:bg-sky-500/25 disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${checkingAgent ? 'animate-spin' : ''}`} />
-              {checkingAgent ? 'Verificando porta 8765...' : 'Reconectar e Atualizar Diagnóstico'}
+              {checkingAgent ? 'Verificando portas 8765..8770...' : 'Reconectar e Atualizar Diagnóstico'}
             </button>
 
             {agentStatus.error && !agentStatus.connected && (
@@ -272,6 +271,49 @@ export function LocalAgentView({
         </section>
       </div>
 
+      {agentStatus.diagnostics && (
+        <section className="rounded-xl border border-white/[0.07] bg-[#131A29] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-display text-sm font-semibold text-slate-100">
+              Diagnóstico Granular da Ponte Local (6 etapas)
+            </h3>
+            <span className="font-mono text-[11px] text-slate-400">
+              Alvo: {agentStatus.url}
+              {agentStatus.viaExtension ? ' · via Extensão Chrome MV3' : ''}
+            </span>
+          </div>
+          <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {[
+              { key: 'processPid', label: '1. Processo / PID', stage: agentStatus.diagnostics.processPid },
+              { key: 'tcpPort', label: '2. Porta TCP', stage: agentStatus.diagnostics.tcpPort },
+              { key: 'healthCheck', label: '3. Endpoint /health', stage: agentStatus.diagnostics.healthCheck },
+              { key: 'statusAuth', label: '4. Auth /status', stage: agentStatus.diagnostics.statusAuth },
+              { key: 'corsPna', label: '5. CORS / Rede Local', stage: agentStatus.diagnostics.corsPna },
+              { key: 'dadosSync', label: '6. Sync dados/', stage: agentStatus.diagnostics.dadosSync },
+            ].map(({ key, label, stage }) => (
+              <div
+                key={key}
+                className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                  stage.status === 'ok'
+                    ? 'border-emerald-500/30 bg-emerald-950/15 text-emerald-200'
+                    : stage.status === 'warn'
+                      ? 'border-amber-500/30 bg-amber-950/15 text-amber-200'
+                      : 'border-rose-500/35 bg-rose-950/20 text-rose-200'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 font-semibold">
+                  <span>{label}</span>
+                  <span className="font-mono text-[10px] uppercase">
+                    {stage.status === 'ok' ? 'OK' : stage.status === 'warn' ? 'AVISO' : 'FALHA'}
+                  </span>
+                </div>
+                <p className="mt-1 font-mono text-[11px] leading-snug opacity-90">{stage.detail}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {agentStatus.connected && (
         <section className="rounded-xl border border-emerald-500/30 bg-[#131A29] p-6">
           <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
@@ -281,9 +323,14 @@ export function LocalAgentView({
                 <h3 className="font-display text-base font-semibold text-slate-100">
                   Computador conectado em tempo real
                 </h3>
+                {agentStatus.viaExtension && (
+                  <span className="rounded border border-cyan-400/40 bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-cyan-200">
+                    via Extensão Chrome MV3
+                  </span>
+                )}
               </div>
               <p className="mt-1 font-mono text-[11px] text-slate-400">
-                Operador: {agentStatus.username || 'local'} · Sistema: {agentStatus.platform || 'Windows'}
+                Operador: {agentStatus.username || 'local'} · Porta: {agentStatus.port || 8765} · PID: {agentStatus.pid ?? '?'} · Sistema: {agentStatus.platform || 'Windows'}
                 {agentStatus.lastCheckedAt
                   ? ` · Verificado às ${new Date(agentStatus.lastCheckedAt).toLocaleTimeString('pt-BR')}`
                   : ''}
@@ -352,7 +399,7 @@ export function LocalAgentView({
                   : 'Disponível'}
               </p>
               <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                Agente v{agentStatus.version || '5.6.1'} · {isAgentAtLeast(agentStatus.version, '5.6.1') ? 'Atualizado' : 'Atualizar para v5.6.1'}
+                Agente v{agentStatus.version || '6.0.0'} · {isAgentAtLeast(agentStatus.version, '6.0.0') ? 'Atualizado' : 'Atualizar para v6.0.0'}
               </p>
             </div>
             <div className="rounded-lg border border-white/[0.06] bg-[#0D121D] p-3.5">
@@ -439,12 +486,12 @@ export function LocalAgentView({
             )}
           </div>
 
-          {/* Chrome Bridge v5.3 Status Card */}
+          {/* Chrome Bridge v6.0.0 Status Card */}
           <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0D121D] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
                 <Globe className="h-4 w-4 text-cyan-400" />
-                <span>Chrome Bridge v5.3 (YouTube Play/Skip Ad, Abas e Tela Cheia)</span>
+                <span>Chrome Bridge MV3 v6.0.0 (Relay PNA Local, YouTube Play/Skip Ad e Abas)</span>
               </div>
               <span
                 className={`text-xs font-medium ${
@@ -533,9 +580,9 @@ export function LocalAgentView({
               </div>
             ) : (
               <p className="mt-2 text-xs text-slate-500">
-                {isAgentAtLeast(agentStatus.version, '5.6.1')
+                {isAgentAtLeast(agentStatus.version, '6.0.0')
                   ? 'Clique em "Escanear Discos Agora" para mapear todas as unidades conectadas.'
-                  : 'Baixe o ZIP v5.6.1 e execute Conectar-Jarvis.bat para encerrar qualquer versão antiga na porta 8765 e ativar o diagnóstico real.'}
+                  : 'Baixe o ZIP v6.0.0 e execute Conectar-Jarvis.bat para encerrar qualquer versão antiga na porta 8765 e ativar o diagnóstico completo.'}
               </p>
             )}
           </div>

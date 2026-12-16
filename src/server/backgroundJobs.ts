@@ -7,6 +7,7 @@ import type {
   GroundingSource,
   StudioDeliverable,
 } from '../types/jarvis.ts';
+import { persistBackgroundJobToFirestore } from './cloudSchedulerWorker.ts';
 
 const jobStore = new Map<string, BackgroundJob>();
 const jobAbortControllers = new Map<string, AbortController>();
@@ -130,6 +131,7 @@ export interface DispatchJobOutput {
 export function dispatchBackgroundJob(params: {
   kind: BackgroundJobKind;
   title: string;
+  ownerId?: string;
   initialStatusText?: string;
   runner: (ctx: {
     signal: AbortSignal;
@@ -153,6 +155,18 @@ export function dispatchBackgroundJob(params: {
   jobAbortControllers.set(id, ctrl);
   pruneOldJobs();
 
+  if (params.ownerId) {
+    void persistBackgroundJobToFirestore({
+      ownerId: params.ownerId,
+      jobId: job.id,
+      kind: job.kind,
+      title: job.title,
+      status: job.status,
+      progressPct: job.progressPct,
+      statusText: job.statusText,
+    });
+  }
+
   const emitUpdate = (patch: Partial<BackgroundJob>) => {
     const current = jobStore.get(id);
     if (!current || current.status === 'cancelled') return;
@@ -163,6 +177,20 @@ export function dispatchBackgroundJob(params: {
     };
     jobStore.set(id, next);
     jobEmitter.emit(id, next);
+    if (params.ownerId) {
+      void persistBackgroundJobToFirestore({
+        ownerId: params.ownerId,
+        jobId: next.id,
+        kind: next.kind,
+        title: next.title,
+        status: next.status,
+        progressPct: next.progressPct,
+        statusText: next.statusText,
+        resultReply: next.resultReply,
+        providerLabel: next.providerLabel,
+        error: next.error,
+      });
+    }
   };
 
   void (async () => {

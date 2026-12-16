@@ -67,6 +67,20 @@
         "dailyBriefingEnabled": {
           "type": "boolean"
         },
+        "defaultWorkspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ghostPilotMaxSteps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 15
+        },
+        "disabledModules": {
+          "type": "array",
+          "description": "Lista de IDs de módulos nativos desativados pelo usuário."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -115,6 +129,11 @@
           "type": "array",
           "description": "Vetor semantico compacto (<= 256 dimensoes) para recuperacao por similaridade."
         },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -158,6 +177,11 @@
         "embedding": {
           "type": "array",
           "description": "Vetor semantico compacto (<= 256 dimensoes) do episodio."
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
         },
         "createdAt": {
           "type": "string",
@@ -208,6 +232,11 @@
         "embedding": {
           "type": "array",
           "description": "Vetor semantico compacto (<= 256 dimensoes) da skill."
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
         },
         "createdAt": {
           "type": "string",
@@ -347,6 +376,10 @@
         "crossReviewNote": {
           "type": "string",
           "maxLength": 400
+        },
+        "sector": {
+          "type": "string",
+          "maxLength": 80
         },
         "createdAt": {
           "type": "string",
@@ -509,6 +542,81 @@
         }
       },
       "required": ["ownerId", "title", "details", "targetTimeIso", "notifyAtIso", "status", "createdAt", "updatedAt"]
+    },
+    "ProjectWorkspace": {
+      "title": "ProjectWorkspace",
+      "description": "Workspace isolado de memórias e skills por projeto dentro do Cérebro.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 400 },
+        "isDefault": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "slug", "name", "isDefault", "createdAt", "updatedAt"]
+    },
+    "ScheduledTask": {
+      "title": "ScheduledTask",
+      "description": "Tarefa periódica persistida no Firestore para execução via Google Cloud Scheduler.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "taskType": { "type": "string", "enum": ["research", "evolution_scan", "briefing", "custom_prompt"] },
+        "promptOrQuery": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "intervalMinutes": { "type": "integer", "minimum": 15, "maximum": 10080 },
+        "nextRunAtIso": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "lastRunAtIso": { "type": "string", "maxLength": 64 },
+        "lastResultSummary": { "type": "string", "maxLength": 2000 },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "enabled": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["idle", "running", "completed", "error"] },
+        "workspaceId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "taskType", "promptOrQuery", "intervalMinutes", "nextRunAtIso", "enabled", "status", "createdAt", "updatedAt"]
+    },
+    "BackgroundJobDoc": {
+      "title": "BackgroundJobDoc",
+      "description": "Estado persistido de trabalhos em segundo plano no Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "kind": { "type": "string", "enum": ["chat_heavy", "studio_deliverable", "music_composition", "reverse_engineering", "research_deep"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "status": { "type": "string", "enum": ["queued", "running", "completed", "failed", "cancelled"] },
+        "progressPct": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "statusText": { "type": "string", "maxLength": 200 },
+        "resultReply": { "type": "string", "maxLength": 24000 },
+        "providerLabel": { "type": "string", "maxLength": 120 },
+        "error": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "jobId", "kind", "title", "status", "progressPct", "statusText", "createdAt", "updatedAt"]
+    },
+    "CustomEvolutionSector": {
+      "title": "CustomEvolutionSector",
+      "description": "Setor de pesquisa evolutiva proposto pelo Jarvis ou configurado pelo usuário.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sectorKey": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "sectorLabel": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "queries": { "type": "array" },
+        "improvementNote": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "proposedBy": { "type": "string", "enum": ["jarvis_radar", "user"] },
+        "lastScannedAtIso": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "sectorKey", "sectorLabel", "queries", "improvementNote", "status", "proposedBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -547,6 +655,22 @@
     "/users/{userId}/reminders/{reminderId}": {
       "schema": { "$ref": "#/entities/JarvisReminder" },
       "description": "Agenda de compromissos com antecedência automática de 2 horas."
+    },
+    "/users/{userId}/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/ProjectWorkspace" },
+      "description": "Workspaces separados por contexto/projeto no Cérebro."
+    },
+    "/users/{userId}/scheduledTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/ScheduledTask" },
+      "description": "Agendamento persistente disparado pelo Google Cloud Scheduler."
+    },
+    "/users/{userId}/backgroundJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/BackgroundJobDoc" },
+      "description": "Trabalhos em segundo plano persistidos no Firestore."
+    },
+    "/users/{userId}/evolutionSectors/{sectorId}": {
+      "schema": { "$ref": "#/entities/CustomEvolutionSector" },
+      "description": "Setores de pesquisa evolutiva propostos e aprovados para o Radar."
     }
   }
 }

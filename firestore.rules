@@ -56,6 +56,9 @@ service cloud.firestore {
         && (!('huntPausedUntilIso' in data) || (data.huntPausedUntilIso is string && data.huntPausedUntilIso.size() <= 64))
         && (!('huntThrottleLevel' in data) || data.huntThrottleLevel in ['normal', 'reduced', 'paused'])
         && (!('dailyBriefingEnabled' in data) || data.dailyBriefingEnabled is bool)
+        && (!('defaultWorkspaceId' in data) || (data.defaultWorkspaceId is string && data.defaultWorkspaceId.size() >= 1 && data.defaultWorkspaceId.size() <= 64))
+        && (!('ghostPilotMaxSteps' in data) || (data.ghostPilotMaxSteps is int && data.ghostPilotMaxSteps >= 1 && data.ghostPilotMaxSteps <= 15))
+        && (!('disabledModules' in data) || (data.disabledModules is list && data.disabledModules.size() <= 30 && (data.disabledModules.size() == 0 || (data.disabledModules[0] is string && data.disabledModules[0].size() <= 64))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -73,6 +76,7 @@ service cloud.firestore {
         && data.content.size() <= 1800
         && (!('aliases' in data) || (data.aliases is string && data.aliases.size() <= 240))
         && (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 500))
+        && (!('workspaceId' in data) || (data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 64))
         && isValidEmbedding(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -94,6 +98,7 @@ service cloud.firestore {
         && data.turnCount is int
         && data.turnCount >= 1
         && data.turnCount <= 500
+        && (!('workspaceId' in data) || (data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 64))
         && isValidEmbedding(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -116,6 +121,7 @@ service cloud.firestore {
         && data.usageCount is int
         && data.usageCount >= 1
         && data.usageCount <= 100000
+        && (!('workspaceId' in data) || (data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 64))
         && isValidEmbedding(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -186,6 +192,7 @@ service cloud.firestore {
         ))
         && data.status in ['pending', 'approved', 'rejected']
         && (!('crossReviewNote' in data) || (data.crossReviewNote is string && data.crossReviewNote.size() <= 400))
+        && (!('sector' in data) || (data.sector is string && data.sector.size() <= 80))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -212,21 +219,21 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
-      allow create: if isOwner(userId)
-        && isValidId(userId)
-        && incoming().keys().hasAll(['uid', 'displayName', 'personalityMode', 'voiceName', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['uid', 'displayName', 'personalityMode', 'voiceName', 'vadSensitivity', 'cognitiveMode', 'visualTheme', 'defaultMissionCycles', 'openRoutingPriority', 'preferredOpenFamily', 'crossReviewEnabled', 'autoEvolutionEnabled', 'huntPausedUntilIso', 'huntThrottleLevel', 'dailyBriefingEnabled', 'createdAt', 'updatedAt'])
-        && isValidUserProfile(incoming(), userId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isOwner(userId)
-        && isValidId(userId)
-        && isValidUserProfile(incoming(), userId)
-        && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'personalityMode', 'voiceName', 'vadSensitivity', 'cognitiveMode', 'visualTheme', 'defaultMissionCycles', 'openRoutingPriority', 'preferredOpenFamily', 'crossReviewEnabled', 'autoEvolutionEnabled', 'huntPausedUntilIso', 'huntThrottleLevel', 'dailyBriefingEnabled', 'updatedAt']);
-      allow delete: if false;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && incoming().keys().hasAll(['uid', 'displayName', 'personalityMode', 'voiceName', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['uid', 'displayName', 'personalityMode', 'voiceName', 'vadSensitivity', 'cognitiveMode', 'visualTheme', 'defaultMissionCycles', 'openRoutingPriority', 'preferredOpenFamily', 'crossReviewEnabled', 'autoEvolutionEnabled', 'huntPausedUntilIso', 'huntThrottleLevel', 'dailyBriefingEnabled', 'defaultWorkspaceId', 'ghostPilotMaxSteps', 'disabledModules', 'createdAt', 'updatedAt'])
+          && isValidUserProfile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidUserProfile(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'personalityMode', 'voiceName', 'vadSensitivity', 'cognitiveMode', 'visualTheme', 'defaultMissionCycles', 'openRoutingPriority', 'preferredOpenFamily', 'crossReviewEnabled', 'autoEvolutionEnabled', 'huntPausedUntilIso', 'huntThrottleLevel', 'dailyBriefingEnabled', 'defaultWorkspaceId', 'ghostPilotMaxSteps', 'disabledModules', 'updatedAt']);
+        allow delete: if false;
 
       match /memories/{memoryId} {
         allow get: if isOwner(userId) && isValidId(memoryId);
@@ -235,7 +242,7 @@ service cloud.firestore {
           && isValidId(memoryId)
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().keys().hasAll(['ownerId', 'category', 'title', 'content', 'createdAt', 'updatedAt'])
-          && incoming().keys().hasOnly(['ownerId', 'category', 'title', 'content', 'aliases', 'sourceUrl', 'embedding', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'category', 'title', 'content', 'aliases', 'sourceUrl', 'embedding', 'workspaceId', 'createdAt', 'updatedAt'])
           && isValidCerebroMemory(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
@@ -245,7 +252,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'content', 'aliases', 'sourceUrl', 'embedding', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'content', 'aliases', 'sourceUrl', 'embedding', 'workspaceId', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(memoryId);
       }
 
@@ -256,7 +263,7 @@ service cloud.firestore {
           && isValidId(episodeId)
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().keys().hasAll(['ownerId', 'sessionLabel', 'summary', 'transcriptText', 'turnCount', 'createdAt', 'updatedAt'])
-          && incoming().keys().hasOnly(['ownerId', 'sessionLabel', 'summary', 'transcriptText', 'turnCount', 'embedding', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'sessionLabel', 'summary', 'transcriptText', 'turnCount', 'embedding', 'workspaceId', 'createdAt', 'updatedAt'])
           && isValidEpisode(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
@@ -266,7 +273,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['sessionLabel', 'summary', 'transcriptText', 'turnCount', 'embedding', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sessionLabel', 'summary', 'transcriptText', 'turnCount', 'embedding', 'workspaceId', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(episodeId);
       }
 
@@ -277,7 +284,7 @@ service cloud.firestore {
           && isValidId(skillId)
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().keys().hasAll(['ownerId', 'title', 'domain', 'summary', 'validatedScript', 'usageCount', 'createdAt', 'updatedAt'])
-          && incoming().keys().hasOnly(['ownerId', 'title', 'domain', 'summary', 'validatedScript', 'usageCount', 'embedding', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'title', 'domain', 'summary', 'validatedScript', 'usageCount', 'embedding', 'workspaceId', 'createdAt', 'updatedAt'])
           && isValidSkill(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
@@ -287,7 +294,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'domain', 'summary', 'validatedScript', 'usageCount', 'embedding', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'domain', 'summary', 'validatedScript', 'usageCount', 'embedding', 'workspaceId', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(skillId);
       }
 
@@ -319,7 +326,7 @@ service cloud.firestore {
           && isValidId(proposalId)
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().keys().hasAll(['ownerId', 'repoFullName', 'repoUrl', 'title', 'category', 'stars', 'license', 'ramEstimateMb', 'compatibility8Gb', 'whatItDoes', 'howItImprovesJarvis', 'realRisks', 'installMethod', 'status', 'createdAt', 'updatedAt'])
-          && incoming().keys().hasOnly(['ownerId', 'repoFullName', 'repoUrl', 'title', 'category', 'stars', 'license', 'ramEstimateMb', 'compatibility8Gb', 'whatItDoes', 'howItImprovesJarvis', 'realRisks', 'installMethod', 'suggestedEndpointOrCmd', 'suggestedArgs', 'status', 'crossReviewNote', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'repoFullName', 'repoUrl', 'title', 'category', 'sector', 'stars', 'license', 'ramEstimateMb', 'compatibility8Gb', 'whatItDoes', 'howItImprovesJarvis', 'realRisks', 'installMethod', 'suggestedEndpointOrCmd', 'suggestedArgs', 'status', 'crossReviewNote', 'createdAt', 'updatedAt'])
           && isValidEvolutionProposal(incoming(), userId)
           && incoming().status == 'pending'
           && incoming().createdAt == request.time
@@ -443,6 +450,184 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'details', 'targetTimeIso', 'notifyAtIso', 'status', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(reminderId);
+      }
+
+      function isValidWorkspace(data, userId) {
+        return data.ownerId is string
+          && data.ownerId == userId
+          && isValidId(data.ownerId)
+          && data.slug is string
+          && data.slug.size() >= 1
+          && data.slug.size() <= 64
+          && data.name is string
+          && data.name.size() >= 1
+          && data.name.size() <= 80
+          && (!('description' in data) || (data.description is string && data.description.size() <= 400))
+          && data.isDefault is bool
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      match /workspaces/{workspaceId} {
+        allow get: if isOwner(userId) && isValidId(workspaceId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(workspaceId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'slug', 'name', 'isDefault', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'slug', 'name', 'description', 'isDefault', 'createdAt', 'updatedAt'])
+          && isValidWorkspace(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(workspaceId)
+          && isValidWorkspace(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['slug', 'name', 'description', 'isDefault', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(workspaceId);
+      }
+
+      function isValidScheduledTask(data, userId) {
+        return data.ownerId is string
+          && data.ownerId == userId
+          && isValidId(data.ownerId)
+          && data.title is string
+          && data.title.size() >= 1
+          && data.title.size() <= 140
+          && data.taskType in ['research', 'evolution_scan', 'briefing', 'custom_prompt']
+          && data.promptOrQuery is string
+          && data.promptOrQuery.size() >= 1
+          && data.promptOrQuery.size() <= 1200
+          && data.intervalMinutes is int
+          && data.intervalMinutes >= 15
+          && data.intervalMinutes <= 10080
+          && data.nextRunAtIso is string
+          && data.nextRunAtIso.size() >= 10
+          && data.nextRunAtIso.size() <= 64
+          && (!('lastRunAtIso' in data) || (data.lastRunAtIso is string && data.lastRunAtIso.size() <= 64))
+          && (!('lastResultSummary' in data) || (data.lastResultSummary is string && data.lastResultSummary.size() <= 2000))
+          && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500))
+          && data.enabled is bool
+          && data.status in ['idle', 'running', 'completed', 'error']
+          && (!('workspaceId' in data) || (data.workspaceId is string && data.workspaceId.size() <= 64))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      match /scheduledTasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(taskId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'title', 'taskType', 'promptOrQuery', 'intervalMinutes', 'nextRunAtIso', 'enabled', 'status', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'title', 'taskType', 'promptOrQuery', 'intervalMinutes', 'nextRunAtIso', 'lastRunAtIso', 'lastResultSummary', 'lastError', 'enabled', 'status', 'workspaceId', 'createdAt', 'updatedAt'])
+          && isValidScheduledTask(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(taskId)
+          && isValidScheduledTask(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'taskType', 'promptOrQuery', 'intervalMinutes', 'nextRunAtIso', 'lastRunAtIso', 'lastResultSummary', 'lastError', 'enabled', 'status', 'workspaceId', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(taskId);
+      }
+
+      function isValidBackgroundJobDoc(data, userId) {
+        return data.ownerId is string
+          && data.ownerId == userId
+          && isValidId(data.ownerId)
+          && data.jobId is string
+          && data.jobId.size() >= 1
+          && data.jobId.size() <= 100
+          && data.kind in ['chat_heavy', 'studio_deliverable', 'music_composition', 'reverse_engineering', 'research_deep']
+          && data.title is string
+          && data.title.size() >= 1
+          && data.title.size() <= 140
+          && data.status in ['queued', 'running', 'completed', 'failed', 'cancelled']
+          && data.progressPct is int
+          && data.progressPct >= 0
+          && data.progressPct <= 100
+          && data.statusText is string
+          && data.statusText.size() <= 200
+          && (!('resultReply' in data) || (data.resultReply is string && data.resultReply.size() <= 24000))
+          && (!('providerLabel' in data) || (data.providerLabel is string && data.providerLabel.size() <= 120))
+          && (!('error' in data) || (data.error is string && data.error.size() <= 500))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      match /backgroundJobs/{jobId} {
+        allow get: if isOwner(userId) && isValidId(jobId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(jobId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'jobId', 'kind', 'title', 'status', 'progressPct', 'statusText', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'jobId', 'kind', 'title', 'status', 'progressPct', 'statusText', 'resultReply', 'providerLabel', 'error', 'createdAt', 'updatedAt'])
+          && isValidBackgroundJobDoc(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(jobId)
+          && isValidBackgroundJobDoc(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().jobId == existing().jobId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progressPct', 'statusText', 'resultReply', 'providerLabel', 'error', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(jobId);
+      }
+
+      function isValidEvolutionSector(data, userId) {
+        return data.ownerId is string
+          && data.ownerId == userId
+          && isValidId(data.ownerId)
+          && data.sectorKey is string
+          && data.sectorKey.size() >= 1
+          && data.sectorKey.size() <= 64
+          && data.sectorLabel is string
+          && data.sectorLabel.size() >= 1
+          && data.sectorLabel.size() <= 140
+          && data.queries is list
+          && data.queries.size() >= 1
+          && data.queries.size() <= 6
+          && data.queries[0] is string
+          && data.queries[0].size() <= 200
+          && data.improvementNote is string
+          && data.improvementNote.size() >= 1
+          && data.improvementNote.size() <= 500
+          && data.status in ['pending', 'approved', 'rejected']
+          && data.proposedBy in ['jarvis_radar', 'user']
+          && (!('lastScannedAtIso' in data) || (data.lastScannedAtIso is string && data.lastScannedAtIso.size() <= 64))
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      match /evolutionSectors/{sectorId} {
+        allow get: if isOwner(userId) && isValidId(sectorId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(sectorId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'sectorKey', 'sectorLabel', 'queries', 'improvementNote', 'status', 'proposedBy', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'sectorKey', 'sectorLabel', 'queries', 'improvementNote', 'status', 'proposedBy', 'lastScannedAtIso', 'createdAt', 'updatedAt'])
+          && isValidEvolutionSector(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(sectorId)
+          && isValidEvolutionSector(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().sectorKey == existing().sectorKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sectorLabel', 'queries', 'improvementNote', 'status', 'lastScannedAtIso', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(sectorId);
       }
     }
   }

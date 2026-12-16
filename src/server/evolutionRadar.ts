@@ -110,12 +110,52 @@ interface GitHubRepoItem {
   size?: number;
 }
 
-interface SectorQuerySpec {
+export interface SectorQuerySpec {
   sector: EvolutionSector;
   sectorLabel: string;
   queries: string[];
   improvementNote: string;
 }
+
+export interface SuggestedNewSectorSpec {
+  sectorKey: string;
+  sectorLabel: string;
+  queries: string[];
+  improvementNote: string;
+}
+
+export const DEFAULT_EVOLUTION_SECTOR_SUGGESTIONS: SuggestedNewSectorSpec[] = [
+  {
+    sectorKey: 'ai_models_releases',
+    sectorLabel: 'Lançamentos de Modelos & Benchmarks de IA',
+    queries: [
+      'llm benchmark leaderboard open weights mcp OR cli',
+      'modelcontextprotocol multi model router',
+    ],
+    improvementNote:
+      'Descobre novos roteadores e ferramentas leves para comparar modelos abertos e lançamentos de IA automaticamente.',
+  },
+  {
+    sectorKey: 'productivity_workflows',
+    sectorLabel: 'Produtividade, Agenda & Automação Pessoal',
+    queries: [
+      'markdown knowledge base mcp server lightweight',
+      'task scheduler calendar automation cli',
+    ],
+    improvementNote:
+      'Adiciona conectores leves de notas, tarefas e organização pessoal para os workspaces do Cérebro.',
+  },
+  {
+    sectorKey: 'legal_brazil_research',
+    sectorLabel: 'Pesquisa Jurídica & Legislação Brasileira',
+    queries: [
+      'brazilian law legislation scraper mcp OR cli',
+      'document pdf citation extractor lightweight',
+    ],
+    improvementNote:
+      'Amplia a capacidade do modo Rigor Verificado na busca de legislação, diários oficiais e citações documentais.',
+  },
+];
 
 export const MULTI_SECTOR_QUERIES: SectorQuerySpec[] = [
   {
@@ -310,9 +350,11 @@ const CURATED_FALLBACKS_BY_SECTOR: EvolutionProposalDraft[] = [
 
 export async function scanGitHubEvolutionSandbox(params?: {
   existingRepos?: string[];
+  extraSectors?: SectorQuerySpec[];
   force?: boolean;
 }): Promise<{
   proposals: EvolutionProposalDraft[];
+  suggestedSectors: SuggestedNewSectorSpec[];
   scannedAt: string;
   fromCache: boolean;
 }> {
@@ -320,9 +362,12 @@ export async function scanGitHubEvolutionSandbox(params?: {
     (params?.existingRepos || []).map((r) => r.toLowerCase().trim())
   );
 
+  const allSectors = [...MULTI_SECTOR_QUERIES, ...(params?.extraSectors || [])];
+
   if (!params?.force && cachedScanProposals.length > 0 && Date.now() - lastScanAt < 45 * 60 * 1000) {
     return {
       proposals: cachedScanProposals.filter((p) => !existingSet.has(p.repoFullName.toLowerCase())),
+      suggestedSectors: DEFAULT_EVOLUTION_SECTOR_SUGGESTIONS,
       scannedAt: new Date(lastScanAt).toISOString(),
       fromCache: true,
     };
@@ -330,7 +375,7 @@ export async function scanGitHubEvolutionSandbox(params?: {
 
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'JarvisEvolutionRadar/5.3',
+    'User-Agent': 'JarvisEvolutionRadar/6.0',
   };
   if (process.env.GITHUB_MODELS_TOKEN) {
     headers.Authorization = `Bearer ${process.env.GITHUB_MODELS_TOKEN}`;
@@ -339,14 +384,14 @@ export async function scanGitHubEvolutionSandbox(params?: {
   const collected: EvolutionProposalDraft[] = [];
   const seenRepos = new Set<string>(existingSet);
 
-  // Na varredura forcada cobre todos os 4 setores; na automatica alterna 2 setores por ciclo (leve para rede/cota)
+  // Na varredura forcada cobre todos os setores ativos (padrao + aprovados no Firestore); na automatica alterna 2 por ciclo
   const sectorsToScan = params?.force
-    ? MULTI_SECTOR_QUERIES
+    ? allSectors
     : [
-        MULTI_SECTOR_QUERIES[sectorRotationCursor % MULTI_SECTOR_QUERIES.length],
-        MULTI_SECTOR_QUERIES[(sectorRotationCursor + 1) % MULTI_SECTOR_QUERIES.length],
+        allSectors[sectorRotationCursor % allSectors.length],
+        allSectors[(sectorRotationCursor + 1) % allSectors.length],
       ];
-  sectorRotationCursor = (sectorRotationCursor + 2) % MULTI_SECTOR_QUERIES.length;
+  sectorRotationCursor = (sectorRotationCursor + 2) % allSectors.length;
 
   for (const sectorSpec of sectorsToScan) {
     const q = sectorSpec.queries[0];
@@ -418,23 +463,14 @@ export async function scanGitHubEvolutionSandbox(params?: {
 
   return {
     proposals: cachedScanProposals.filter((p) => !existingSet.has(p.repoFullName.toLowerCase())),
+    suggestedSectors: DEFAULT_EVOLUTION_SECTOR_SUGGESTIONS,
     scannedAt: new Date(lastScanAt).toISOString(),
     fromCache: false,
   };
 }
 
-let evolutionTimerStarted = false;
 export function startEvolutionBackgroundTimer(): void {
-  if (evolutionTimerStarted) return;
-  evolutionTimerStarted = true;
-  // Primeira varredura silenciosa 20s apos subir, depois a cada 4 horas
-  setTimeout(() => {
-    void scanGitHubEvolutionSandbox({ force: false }).catch(() => {});
-  }, 20_000);
-  const timer = setInterval(() => {
-    void scanGitHubEvolutionSandbox({ force: true }).catch(() => {});
-  }, 4 * 60 * 60 * 1000);
-  if (typeof timer.unref === 'function') timer.unref();
+  // Desativado intencionalmente: a caça periódica roda exclusivamente via Cloud Scheduler + Firestore (/api/jarvis/scheduler/tick).
 }
 
 export function getHuntThrottleIntervalMs(

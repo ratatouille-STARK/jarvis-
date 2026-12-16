@@ -1,13 +1,18 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Brain,
+  CalendarClock,
+  Check,
   ChevronDown,
   ChevronUp,
   Download,
   ExternalLink,
+  FolderKanban,
   History,
   LogIn,
   LogOut,
+  Play,
   Plus,
   Search,
   Sliders,
@@ -15,17 +20,23 @@ import {
   Trash2,
   Upload,
   Volume2,
+  X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { CopyableBlockCard, InlineCopyButton } from './CopyableBlockCard';
 import type {
   CerebroMemory,
+  CloudWorkerStatus,
   CognitiveMode,
   ConversationEpisode,
+  CustomEvolutionSector,
   HuntThrottleLevel,
   OpenRoutingPriority,
   PersonalityMode,
   PreferredOpenFamily,
+  ProjectWorkspace,
+  ScheduledTask,
+  ScheduledTaskType,
   VadSensitivity,
   ValidatedSkill,
   VisualTheme,
@@ -37,12 +48,19 @@ interface CerebroViewProps {
   memories: CerebroMemory[];
   episodes: ConversationEpisode[];
   skills: ValidatedSkill[];
+  workspaces?: ProjectWorkspace[];
+  activeWorkspaceId?: string;
+  defaultWorkspaceId?: string;
+  scheduledTasks?: ScheduledTask[];
+  evolutionSectors?: CustomEvolutionSector[];
+  cloudWorkerStatus?: CloudWorkerStatus | null;
   personalityMode: PersonalityMode;
   voiceName: string;
   vadSensitivity: VadSensitivity;
   cognitiveMode: CognitiveMode;
   visualTheme: VisualTheme;
   defaultMissionCycles: number;
+  ghostPilotMaxSteps?: number;
   openRoutingPriority: OpenRoutingPriority;
   preferredOpenFamily: PreferredOpenFamily;
   crossReviewEnabled?: boolean;
@@ -59,6 +77,8 @@ interface CerebroViewProps {
     cognitiveMode?: CognitiveMode;
     visualTheme?: VisualTheme;
     defaultMissionCycles?: number;
+    ghostPilotMaxSteps?: number;
+    defaultWorkspaceId?: string;
     openRoutingPriority?: OpenRoutingPriority;
     preferredOpenFamily?: PreferredOpenFamily;
     crossReviewEnabled?: boolean;
@@ -71,10 +91,31 @@ interface CerebroViewProps {
     content: string;
     aliases?: string;
     sourceUrl?: string;
+    workspaceId?: string;
   }) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
   onDeleteEpisode: (id: string) => Promise<void>;
   onDeleteSkill: (id: string) => Promise<void>;
+  onSelectWorkspace?: (workspaceId: string) => void;
+  onCreateWorkspace?: (input: { name: string; description?: string; isDefault?: boolean }) => Promise<void>;
+  onDeleteWorkspace?: (workspaceId: string) => Promise<void>;
+  onCreateScheduledTask?: (input: {
+    title: string;
+    taskType: ScheduledTaskType;
+    promptOrQuery: string;
+    intervalMinutes: number;
+    workspaceId?: string;
+  }) => Promise<void>;
+  onToggleScheduledTask?: (task: ScheduledTask, enabled: boolean) => Promise<void>;
+  onDeleteScheduledTask?: (taskId: string) => Promise<void>;
+  onRunSchedulerTickNow?: () => Promise<void>;
+  onCreateEvolutionSector?: (input: {
+    sectorLabel: string;
+    queries: string[];
+    improvementNote: string;
+  }) => Promise<void>;
+  onApproveEvolutionSector?: (sector: CustomEvolutionSector) => Promise<void>;
+  onRejectEvolutionSector?: (sector: CustomEvolutionSector) => Promise<void>;
   onExportBackup?: () => void;
   onImportBackup?: (rawJson: unknown) => Promise<{ ok: boolean; message: string }>;
 }
@@ -165,12 +206,19 @@ export function CerebroView({
   memories,
   episodes,
   skills,
+  workspaces = [],
+  activeWorkspaceId = 'global',
+  defaultWorkspaceId = 'global',
+  scheduledTasks = [],
+  evolutionSectors = [],
+  cloudWorkerStatus = null,
   personalityMode,
   voiceName,
   vadSensitivity,
   cognitiveMode,
   visualTheme,
   defaultMissionCycles,
+  ghostPilotMaxSteps = 5,
   openRoutingPriority,
   preferredOpenFamily,
   crossReviewEnabled = true,
@@ -185,6 +233,16 @@ export function CerebroView({
   onDeleteMemory,
   onDeleteEpisode,
   onDeleteSkill,
+  onSelectWorkspace,
+  onCreateWorkspace,
+  onDeleteWorkspace,
+  onCreateScheduledTask,
+  onToggleScheduledTask,
+  onDeleteScheduledTask,
+  onRunSchedulerTickNow,
+  onCreateEvolutionSector,
+  onApproveEvolutionSector,
+  onRejectEvolutionSector,
   onExportBackup,
   onImportBackup,
 }: CerebroViewProps) {
@@ -193,7 +251,25 @@ export function CerebroView({
   const [content, setContent] = useState('');
   const [aliases, setAliases] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
+  const [memoryScope, setMemoryScope] = useState<'active' | 'global'>('active');
   const [submitting, setSubmitting] = useState(false);
+
+  const [newWsName, setNewWsName] = useState('');
+  const [newWsDesc, setNewWsDesc] = useState('');
+  const [creatingWs, setCreatingWs] = useState(false);
+  const [workspaceFilterMode, setWorkspaceFilterMode] = useState<'scoped' | 'all'>('scoped');
+
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskType, setTaskType] = useState<ScheduledTaskType>('research');
+  const [taskPrompt, setTaskPrompt] = useState('');
+  const [taskInterval, setTaskInterval] = useState(240);
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [runningTick, setRunningTick] = useState(false);
+
+  const [sectorLabel, setSectorLabel] = useState('');
+  const [sectorQuery, setSectorQuery] = useState('');
+  const [sectorNote, setSectorNote] = useState('');
+  const [creatingSector, setCreatingSector] = useState(false);
 
   const [episodeSearch, setEpisodeSearch] = useState('');
   const [expandedEpisodeId, setExpandedEpisodeId] = useState<string | null>(null);
@@ -228,12 +304,14 @@ export function CerebroView({
     if (!title.trim() || !content.trim() || submitting) return;
     setSubmitting(true);
     try {
+      const resolvedScope = memoryScope === 'global' ? 'global' : activeWorkspaceId || 'global';
       await onAddMemory({
         category,
         title: title.trim(),
         content: content.trim(),
         aliases: aliases.trim() || undefined,
         sourceUrl: sourceUrl.trim() || undefined,
+        workspaceId: resolvedScope,
       });
       setTitle('');
       setContent('');
@@ -244,7 +322,72 @@ export function CerebroView({
     }
   };
 
+  const handleCreateWs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newWsName.trim() || !onCreateWorkspace || creatingWs) return;
+    setCreatingWs(true);
+    try {
+      await onCreateWorkspace({ name: newWsName.trim(), description: newWsDesc.trim() || undefined });
+      setNewWsName('');
+      setNewWsDesc('');
+    } finally {
+      setCreatingWs(false);
+    }
+  };
+
+  const handleCreateTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!taskTitle.trim() || !taskPrompt.trim() || !onCreateScheduledTask || creatingTask) return;
+    setCreatingTask(true);
+    try {
+      await onCreateScheduledTask({
+        title: taskTitle.trim(),
+        taskType,
+        promptOrQuery: taskPrompt.trim(),
+        intervalMinutes: taskInterval,
+        workspaceId: activeWorkspaceId || 'global',
+      });
+      setTaskTitle('');
+      setTaskPrompt('');
+    } finally {
+      setCreatingTask(false);
+    }
+  };
+
+  const handleCreateSector = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sectorLabel.trim() || !sectorQuery.trim() || !onCreateEvolutionSector || creatingSector) return;
+    setCreatingSector(true);
+    try {
+      await onCreateEvolutionSector({
+        sectorLabel: sectorLabel.trim(),
+        queries: sectorQuery
+          .split(',')
+          .map((q) => q.trim())
+          .filter(Boolean),
+        improvementNote:
+          sectorNote.trim() ||
+          `Monitora ferramentas leves para ${sectorLabel.trim()} sem comprometer 8 GB RAM.`,
+      });
+      setSectorLabel('');
+      setSectorQuery('');
+      setSectorNote('');
+    } finally {
+      setCreatingSector(false);
+    }
+  };
+
+  const matchesScope = (itemWs?: string) => {
+    if (workspaceFilterMode === 'all') return true;
+    const scope = (itemWs || 'global').trim() || 'global';
+    return scope === 'global' || scope === activeWorkspaceId;
+  };
+
+  const visibleMemories = memories.filter((m) => matchesScope(m.workspaceId));
+  const visibleSkills = skills.filter((s) => matchesScope(s.workspaceId));
+
   const filteredEpisodes = episodes.filter((ep) => {
+    if (!matchesScope(ep.workspaceId)) return false;
     const q = episodeSearch.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -253,6 +396,11 @@ export function CerebroView({
       ep.transcriptText.toLowerCase().includes(q)
     );
   });
+
+  const workspaceNameMap = new Map<string, string>([['global', 'Global']]);
+  for (const ws of workspaces) {
+    workspaceNameMap.set(ws.id, ws.name);
+  }
 
   return (
     <div className="mx-auto max-w-5xl space-y-8 p-6 lg:p-8">
@@ -295,6 +443,457 @@ export function CerebroView({
           </div>
         )}
       </div>
+
+      {/* Workspaces de Memoria & Contexto (Global + Projetos Isolados) */}
+      <section className="rounded-xl border border-white/[0.07] bg-[#131A29] p-6 space-y-4">
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <div className="flex items-center gap-2.5">
+            <FolderKanban className="h-5 w-5 text-cyan-400" />
+            <div>
+              <h3 className="font-display text-base font-semibold text-slate-100">
+                Workspaces do Cérebro (Global + Projetos)
+              </h3>
+              <p className="text-xs text-slate-400">
+                Memórias globais valem em todo lugar; projetos isolam memórias, skills e episódios por contexto sem bloquear novos chats.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0D121D] p-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setWorkspaceFilterMode('scoped')}
+              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                workspaceFilterMode === 'scoped'
+                  ? 'bg-amber-500 text-slate-950 font-semibold'
+                  : 'text-slate-300 hover:text-slate-100'
+              }`}
+            >
+              Global + Ativo
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceFilterMode('all')}
+              className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                workspaceFilterMode === 'all'
+                  ? 'bg-amber-500 text-slate-950 font-semibold'
+                  : 'text-slate-300 hover:text-slate-100'
+              }`}
+            >
+              Todos
+            </button>
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div
+            className={`flex flex-col justify-between rounded-lg border p-3.5 ${
+              activeWorkspaceId === 'global'
+                ? 'border-cyan-400/50 bg-cyan-500/10'
+                : 'border-white/[0.07] bg-[#0D121D]'
+            }`}
+          >
+            <div>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-100">Global (Base Geral)</span>
+                {defaultWorkspaceId === 'global' && (
+                  <span className="text-[11px] text-emerald-400">Padrão</span>
+                )}
+              </div>
+              <p className="mt-1 text-[11px] text-slate-400">
+                Preferências pessoais, hábitos e base transversal presentes em todos os chats.
+              </p>
+            </div>
+            <div className="mt-3 flex items-center gap-2">
+              {onSelectWorkspace && (
+                <button
+                  type="button"
+                  onClick={() => onSelectWorkspace('global')}
+                  className="rounded-md border border-white/[0.08] bg-[#131A29] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/[0.06] whitespace-nowrap"
+                >
+                  {activeWorkspaceId === 'global' ? 'Em uso' : 'Ativar'}
+                </button>
+              )}
+              {defaultWorkspaceId !== 'global' && (
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ defaultWorkspaceId: 'global' })}
+                  className="rounded-md border border-white/[0.08] px-2.5 py-1 text-[11px] text-slate-300 hover:text-amber-300 whitespace-nowrap"
+                >
+                  Definir padrão
+                </button>
+              )}
+            </div>
+          </div>
+
+          {workspaces.map((ws) => {
+            const isActive = activeWorkspaceId === ws.id;
+            const isDefault = defaultWorkspaceId === ws.id;
+            return (
+              <div
+                key={ws.id}
+                className={`flex flex-col justify-between rounded-lg border p-3.5 ${
+                  isActive
+                    ? 'border-cyan-400/50 bg-cyan-500/10'
+                    : 'border-white/[0.07] bg-[#0D121D]'
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate font-semibold text-slate-100">{ws.name}</span>
+                    {isDefault && <span className="text-[11px] text-emerald-400">Padrão</span>}
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">
+                    {ws.description || 'Workspace isolado para contexto e memórias deste projeto.'}
+                  </p>
+                </div>
+                <div className="mt-3 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {onSelectWorkspace && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectWorkspace(ws.id)}
+                        className="rounded-md border border-white/[0.08] bg-[#131A29] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/[0.06] whitespace-nowrap"
+                      >
+                        {isActive ? 'Em uso' : 'Ativar'}
+                      </button>
+                    )}
+                    {!isDefault && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateSettings({ defaultWorkspaceId: ws.id })}
+                        className="rounded-md border border-white/[0.08] px-2.5 py-1 text-[11px] text-slate-300 hover:text-amber-300 whitespace-nowrap"
+                      >
+                        Padrão
+                      </button>
+                    )}
+                  </div>
+                  {onDeleteWorkspace && (
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteWorkspace(ws.id)}
+                      title="Excluir workspace"
+                      className="rounded-md p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {onCreateWorkspace && (
+          <form onSubmit={handleCreateWs} className="grid gap-2.5 pt-1 sm:grid-cols-[1fr_1.4fr_auto]">
+            <input
+              type="text"
+              maxLength={60}
+              value={newWsName}
+              onChange={(e) => setNewWsName(e.target.value)}
+              placeholder="Novo projeto (ex: SaaS Jurídico)"
+              className="rounded-lg border border-white/[0.08] bg-[#0D121D] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none"
+            />
+            <input
+              type="text"
+              maxLength={140}
+              value={newWsDesc}
+              onChange={(e) => setNewWsDesc(e.target.value)}
+              placeholder="Objetivo ou contexto isolado deste workspace (opcional)"
+              className="rounded-lg border border-white/[0.08] bg-[#0D121D] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!newWsName.trim() || creatingWs}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-45 whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {creatingWs ? 'Criando...' : 'Criar Workspace'}
+            </button>
+          </form>
+        )}
+      </section>
+
+      {/* Automacao Persistente Firestore + Cloud Scheduler */}
+      <section className="rounded-xl border border-white/[0.07] bg-[#131A29] p-6 space-y-5">
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <div className="flex items-center gap-2.5">
+            <CalendarClock className="h-5 w-5 text-amber-400" />
+            <div>
+              <h3 className="font-display text-base font-semibold text-slate-100">
+                Automação em Nuvem (Firestore + Cloud Scheduler)
+              </h3>
+              <p className="text-xs text-slate-400">
+                Tarefas agendadas e setores do Radar persistem no Firestore e executam no servidor mesmo com a aba fechada.
+              </p>
+            </div>
+          </div>
+
+          {onRunSchedulerTickNow && (
+            <button
+              type="button"
+              disabled={runningTick || !user}
+              onClick={async () => {
+                setRunningTick(true);
+                try {
+                  await onRunSchedulerTickNow();
+                } finally {
+                  setRunningTick(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-45 whitespace-nowrap shrink-0"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {runningTick ? 'Executando...' : 'Executar Ciclo Agora'}
+            </button>
+          )}
+        </div>
+
+        {cloudWorkerStatus && (
+          <div
+            className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs ${
+              cloudWorkerStatus.offlineAutomationReady
+                ? 'border-emerald-500/35 bg-emerald-950/25 text-emerald-200'
+                : 'border-rose-500/40 bg-rose-950/25 text-rose-200'
+            }`}
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>
+              <p className="font-semibold">
+                {cloudWorkerStatus.offlineAutomationReady
+                  ? 'Worker Cloud Run + Firestore ativo para execução com aba fechada'
+                  : 'Automação com aba fechada INATIVA'}
+              </p>
+              <p className="mt-0.5 opacity-90">{cloudWorkerStatus.diagnosticMessage}</p>
+            </div>
+          </div>
+        )}
+
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="space-y-3">
+            <h4 className="text-xs font-semibold text-slate-200 tabular-nums">
+              Tarefas Agendadas ({scheduledTasks.length})
+            </h4>
+            {onCreateScheduledTask && (
+              <form onSubmit={handleCreateTask} className="space-y-2.5 rounded-lg border border-white/[0.06] bg-[#0D121D] p-3.5">
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={taskTitle}
+                    onChange={(e) => setTaskTitle(e.target.value)}
+                    placeholder="Título (ex: Monitorar preços SSD)"
+                    className="rounded-lg border border-white/[0.08] bg-[#131A29] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={taskType}
+                      onChange={(e) => setTaskType(e.target.value as ScheduledTaskType)}
+                      className="rounded-lg border border-white/[0.08] bg-[#131A29] px-2 py-1.5 text-xs text-slate-100 focus:outline-none"
+                    >
+                      <option value="research">Pesquisa</option>
+                      <option value="evolution_scan">Radar GitHub</option>
+                      <option value="briefing">Briefing</option>
+                      <option value="custom_prompt">Prompt</option>
+                    </select>
+                    <select
+                      value={taskInterval}
+                      onChange={(e) => setTaskInterval(Number(e.target.value))}
+                      className="rounded-lg border border-white/[0.08] bg-[#131A29] px-2 py-1.5 text-xs text-slate-100 tabular-nums focus:outline-none"
+                    >
+                      <option value={60}>A cada 1h</option>
+                      <option value={240}>A cada 4h</option>
+                      <option value={720}>A cada 12h</option>
+                      <option value={1440}>Diário</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    maxLength={400}
+                    value={taskPrompt}
+                    onChange={(e) => setTaskPrompt(e.target.value)}
+                    placeholder="O que o Jarvis deve executar automaticamente?"
+                    className="flex-1 rounded-lg border border-white/[0.08] bg-[#131A29] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!user || !taskTitle.trim() || !taskPrompt.trim() || creatingTask}
+                    className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-45 whitespace-nowrap shrink-0"
+                  >
+                    Agendar
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {scheduledTasks.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                Nenhuma tarefa agendada ainda. Crie acima para o servidor executar periodicamente.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {scheduledTasks.map((task) => (
+                  <div
+                    key={task.id}
+                    className="flex items-start justify-between gap-2.5 rounded-lg border border-white/[0.06] bg-[#0D121D] p-3 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 tabular-nums">
+                        <span className={task.enabled ? 'text-emerald-400' : 'text-slate-500'}>
+                          {task.enabled ? 'Ativa' : 'Pausada'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{task.intervalMinutes} min</span>
+                        {task.lastRunAtIso && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>Última: {new Date(task.lastRunAtIso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}</span>
+                          </>
+                        )}
+                      </div>
+                      <p className="mt-0.5 font-semibold text-slate-100">{task.title}</p>
+                      {task.lastResultSummary && (
+                        <p className="mt-1 line-clamp-2 text-[11px] text-slate-300">
+                          {task.lastResultSummary}
+                        </p>
+                      )}
+                      {task.lastError && (
+                        <p className="mt-1 text-[11px] text-rose-400">{task.lastError}</p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onToggleScheduledTask && (
+                        <button
+                          type="button"
+                          onClick={() => void onToggleScheduledTask(task, !task.enabled)}
+                          className="rounded border border-white/[0.08] px-2 py-1 text-[11px] text-slate-200 hover:bg-white/[0.06]"
+                        >
+                          {task.enabled ? 'Pausar' : 'Ativar'}
+                        </button>
+                      )}
+                      {onDeleteScheduledTask && (
+                        <button
+                          type="button"
+                          onClick={() => void onDeleteScheduledTask(task.id)}
+                          title="Excluir tarefa"
+                          className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-3">
+            <h4 className="text-xs font-semibold text-slate-200 tabular-nums">
+              Setores do Radar de Evolução ({evolutionSectors.length})
+            </h4>
+            {onCreateEvolutionSector && (
+              <form onSubmit={handleCreateSector} className="space-y-2.5 rounded-lg border border-white/[0.06] bg-[#0D121D] p-3.5">
+                <input
+                  type="text"
+                  maxLength={90}
+                  value={sectorLabel}
+                  onChange={(e) => setSectorLabel(e.target.value)}
+                  placeholder="Nome do setor (ex: Automação Fiscal & NF-e)"
+                  className="w-full rounded-lg border border-white/[0.08] bg-[#131A29] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    maxLength={180}
+                    value={sectorQuery}
+                    onChange={(e) => setSectorQuery(e.target.value)}
+                    placeholder="Consultas GitHub separadas por vírgula"
+                    className="flex-1 rounded-lg border border-white/[0.08] bg-[#131A29] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!user || !sectorLabel.trim() || !sectorQuery.trim() || creatingSector}
+                    className="rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-45 whitespace-nowrap shrink-0"
+                  >
+                    Adicionar
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  maxLength={220}
+                  value={sectorNote}
+                  onChange={(e) => setSectorNote(e.target.value)}
+                  placeholder="Como este setor melhora o Jarvis (opcional)"
+                  className="w-full rounded-lg border border-white/[0.08] bg-[#131A29] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+              </form>
+            )}
+
+            {evolutionSectors.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                Setores customizados aparecerão aqui quando sugeridos pelo Radar ou adicionados por você.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {evolutionSectors.map((sec) => (
+                  <div
+                    key={sec.id}
+                    className="flex items-start justify-between gap-2.5 rounded-lg border border-white/[0.06] bg-[#0D121D] p-3 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-[11px]">
+                        <span
+                          className={
+                            sec.status === 'approved'
+                              ? 'text-emerald-400'
+                              : sec.status === 'rejected'
+                                ? 'text-slate-500'
+                                : 'text-amber-300'
+                          }
+                        >
+                          {sec.status === 'approved'
+                            ? 'Ativo no Radar'
+                            : sec.status === 'rejected'
+                              ? 'Ignorado'
+                              : 'Aguardando aprovação'}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 font-semibold text-slate-100">{sec.sectorLabel}</p>
+                      <p className="mt-0.5 text-[11px] text-slate-400">{sec.improvementNote}</p>
+                    </div>
+                    {sec.status === 'pending' && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        {onApproveEvolutionSector && (
+                          <button
+                            type="button"
+                            onClick={() => void onApproveEvolutionSector(sec)}
+                            title="Aprovar setor"
+                            className="rounded bg-amber-500 p-1.5 text-slate-950 hover:bg-amber-400"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {onRejectEvolutionSector && (
+                          <button
+                            type="button"
+                            onClick={() => void onRejectEvolutionSector(sec)}
+                            title="Rejeitar setor"
+                            className="rounded border border-white/[0.08] p-1.5 text-slate-300 hover:bg-white/[0.06]"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* Backup e Restauracao JSON */}
       <section className="rounded-xl border border-emerald-500/25 bg-[#0D121D] p-5">
@@ -500,7 +1099,7 @@ export function CerebroView({
             </div>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-3">
             <div>
               <label className="block text-xs font-medium text-slate-300">
                 Paleta de Cor do Orbe
@@ -533,6 +1132,27 @@ export function CerebroView({
                 <option value={3}>3 ciclos (Padrão)</option>
                 <option value={4}>4 ciclos</option>
                 <option value={5}>5 ciclos (Máximo)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300">
+                Passos Ghost Pilot (Cliques)
+              </label>
+              <select
+                value={ghostPilotMaxSteps}
+                disabled={savingProfile}
+                onChange={(e) =>
+                  onUpdateSettings({ ghostPilotMaxSteps: Number(e.target.value) })
+                }
+                className="mt-1.5 w-full rounded-lg border border-white/[0.08] bg-[#0D121D] px-3 py-2 text-xs text-slate-100 tabular-nums focus:border-cyan-400/60 focus:outline-none"
+              >
+                <option value={1}>1 clique</option>
+                <option value={3}>3 cliques</option>
+                <option value={5}>5 cliques (Padrão)</option>
+                <option value={8}>8 cliques</option>
+                <option value={10}>10 cliques</option>
+                <option value={15}>15 cliques (Máximo)</option>
               </select>
             </div>
           </div>
@@ -606,7 +1226,7 @@ export function CerebroView({
           </p>
 
           <form onSubmit={handleCreate} className="mt-4 space-y-3.5">
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 sm:grid-cols-3">
               <div>
                 <label className="block text-xs font-medium text-slate-300">Categoria</label>
                 <select
@@ -620,6 +1240,19 @@ export function CerebroView({
                   <option value="preference">Preferência</option>
                   <option value="habit">Hábito</option>
                   <option value="shortcut">Atalho</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300">Escopo</label>
+                <select
+                  value={memoryScope}
+                  onChange={(e) => setMemoryScope(e.target.value as 'active' | 'global')}
+                  className="mt-1 w-full rounded-lg border border-white/[0.08] bg-[#0D121D] px-3 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
+                >
+                  <option value="active">
+                    Ativo ({workspaceNameMap.get(activeWorkspaceId) || 'Global'})
+                  </option>
+                  <option value="global">Global (Todos)</option>
                 </select>
               </div>
               <div>
@@ -692,7 +1325,7 @@ export function CerebroView({
       <section className="rounded-xl border border-white/[0.07] bg-[#131A29] p-6">
         <div className="flex items-center justify-between gap-3">
           <h3 className="font-display text-base font-semibold text-slate-100 tabular-nums">
-            Memórias Indexadas ({memories.length})
+            Memórias Indexadas ({visibleMemories.length})
           </h3>
           {!user && (
             <span className="text-xs text-amber-300">
@@ -701,16 +1334,16 @@ export function CerebroView({
           )}
         </div>
 
-        {memories.length === 0 ? (
+        {visibleMemories.length === 0 ? (
           <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0D121D] p-6 text-center">
-            <p className="text-sm text-slate-300">Nenhuma memória registrada ainda.</p>
+            <p className="text-sm text-slate-300">Nenhuma memória registrada neste escopo.</p>
             <p className="mt-1 text-xs text-slate-500">
               Fale naturalmente com o Jarvis ou salve fatos e referências no formulário acima.
             </p>
           </div>
         ) : (
           <div className="mt-4 grid gap-3 md:grid-cols-2">
-            {memories.map((mem) => (
+            {visibleMemories.map((mem) => (
               <div
                 key={mem.id}
                 className="flex items-start justify-between gap-3 rounded-lg border border-white/[0.06] bg-[#0D121D] p-4"
@@ -719,6 +1352,10 @@ export function CerebroView({
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                     <span className="text-sky-400 font-medium">
                       {CATEGORY_LABELS[mem.category] || 'Memória'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-cyan-300">
+                      {workspaceNameMap.get(mem.workspaceId || 'global') || mem.workspaceId || 'Global'}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">
@@ -777,7 +1414,7 @@ export function CerebroView({
             <Sparkles className="h-5 w-5 text-emerald-400" />
             <div>
               <h3 className="font-display text-base font-semibold text-slate-100 tabular-nums">
-                Biblioteca de Skills Auto-Aprendidas ({skills.length})
+                Biblioteca de Skills Auto-Aprendidas ({visibleSkills.length})
               </h3>
               <p className="text-xs text-slate-400">
                 Scripts e padrões salvos automaticamente apenas após validação real (código de saída 0) e inspeção aprovada.
@@ -786,16 +1423,16 @@ export function CerebroView({
           </div>
         </div>
 
-        {skills.length === 0 ? (
+        {visibleSkills.length === 0 ? (
           <div className="mt-4 rounded-lg border border-white/[0.06] bg-[#0D121D] p-6 text-center">
-            <p className="text-sm text-slate-300">Nenhuma skill validada ainda.</p>
+            <p className="text-sm text-slate-300">Nenhuma skill validada neste escopo.</p>
             <p className="mt-1 text-xs text-slate-500">
               Ao concluir missões autônomas de Blender 3D ou código no PC, o Jarvis armazena aqui as soluções que funcionaram.
             </p>
           </div>
         ) : (
           <div className="mt-4 space-y-3">
-            {skills.map((sk) => {
+            {visibleSkills.map((sk) => {
               const isOpen = expandedSkillId === sk.id;
               return (
                 <div
@@ -806,6 +1443,10 @@ export function CerebroView({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                         <span className="font-medium text-emerald-400 uppercase">{sk.domain}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-cyan-300">
+                          {workspaceNameMap.get(sk.workspaceId || 'global') || sk.workspaceId || 'Global'}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">{sk.usageCount}x reutilizada</span>
                         <span aria-hidden="true">·</span>

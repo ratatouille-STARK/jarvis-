@@ -1,0 +1,654 @@
+import http from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
+import {
+  ActivityHandling,
+  EndSensitivity,
+  GoogleGenAI,
+  InteractionStatus,
+  type LiveServerMessage,
+  Modality,
+  StartSensitivity,
+} from '@google/genai';
+import {
+  getGeminiClient,
+  getLiveGeminiClient,
+  invokeDistinctReviewer,
+  routeCognitiveChat,
+} from './cloudRouter.ts';
+import type {
+  CognitiveMode,
+  ModelCategoryRanking,
+  OpenRoutingPriority,
+  PreferredOpenFamily,
+  StudioDeliverable,
+} from '../types/jarvis.ts';
+import { generateMusicCompositionDeliverable, inspectTargetUrlDeep } from './studioEngine.ts';
+import { dispatchBackgroundJob, subscribeBackgroundJob } from './backgroundJobs.ts';
+import { searchBestProductDeals } from './shoppingEngine.ts';
+import { CHAT_TOOLS, LIVE_TOOLS } from './jarvisTools.ts';
+import {
+  type ActiveMcpSummary,
+  buildReminderFromArgs,
+  buildStudioDeliverableFromArgs,
+  buildSystemInstruction,
+  enrichProposedActionsWithYouTube,
+  mapToolCallToMission,
+  mapToolCallToProposalWithAdvice,
+} from './proposalMappers.ts';
+
+function getSilenceDurationMs(vadSensitivity?: string): number {
+  if (vadSensitivity === 'fast') return 650;
+  if (vadSensitivity === 'reflective') return 2100;
+  return 1150;
+}
+
+const HOLD_TRIGGER_REGEX =
+  /\b(espera|espera a[ií]|segura a[ií]|um segundo|calma a[ií]|pausa|aguarda|t[oô] pensando|n[aã]o terminei)\b/i;
+const RESUME_TRIGGER_REGEX =
+  /\b(pode continuar|continua|retoma|prossegue|manda ver|pode falar|manda)\b/i;
+const CONFIRM_VOICE_REGEX =
+  /\b(sim|pode fazer|pode abrir|pode executar|pode seguir|pode prosseguir|autorizado|autorizo|t[aá] autorizado|confirmo|executa|manda ver|manda bala|pode ir|pode falar|pode dizer)\b/i;
+
+export function registerLiveVoiceWs(server: http.Server): void {
+  // Servidor WebSocket para conversa de voz em tempo real (Gemini Live API com VAD otimizado + Pista 2)
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+      if (pathname === '/live') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+        return;
+      }
+      if (pathname === '/__vite_ws') {
+        return;
+      }
+    } catch {
+      // Ignora URL malformada
+    }
+    socket.destroy();
+  });
+
+  wss.on('connection', (clientWs: WebSocket) => {
+    let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let isClosing = false;
+    let isHoldPaused = false;
+    let lastOutputBuffer = '';
+    let activeMcpCache: ActiveMcpSummary[] = [];
+    let latestTelemetryCache: Record<string, unknown> | null = null;
+    let latestCognitiveMode: CognitiveMode = 'balanced';
+    let latestOpenPriority: OpenRoutingPriority = 'open_ceiling_first';
+    let latestPreferredFamily: PreferredOpenFamily = 'auto';
+    let latestCrossReview = true;
+    let latestRankings: ModelCategoryRanking[] = [];
+    const jobUnsubs: Array<() => void> = [];
+
+    const sendSafe = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    clientWs.on('message', async (rawData) => {
+      try {
+        const msg = JSON.parse(rawData.toString()) as {
+          type?: string;
+          audio?: string;
+          text?: string;
+          personalityMode?: string;
+          cognitiveMode?: CognitiveMode;
+          openRoutingPriority?: OpenRoutingPriority;
+          preferredOpenFamily?: PreferredOpenFamily;
+          crossReviewEnabled?: boolean;
+          modelRankings?: ModelCategoryRanking[];
+          vadSensitivity?: string;
+          voiceName?: string;
+          agentConnected?: boolean;
+          browserFolderName?: string | null;
+          systemTelemetry?: Record<string, unknown> | null;
+          memoriesSummary?: string;
+          recallContext?: string;
+          skillsSummary?: string;
+          defaultMissionCycles?: number;
+          activeMcpTools?: ActiveMcpSummary[];
+          pendingEvolutionsSummary?: string;
+          pendingActionsSummary?: string;
+          actionTitle?: string;
+          decision?: string;
+          output?: string;
+        };
+
+        if (msg.type === 'init') {
+          const liveAi = getLiveGeminiClient();
+          if (!liveAi) {
+            sendSafe({
+              type: 'error',
+              error:
+                'Chave Gemini não configurada no servidor (verificado GEMINI_API_KEY, API_KEY, .env e config local). Defina GEMINI_API_KEY ou API_KEY nas variáveis do projeto.',
+            });
+            return;
+          }
+          if (liveSession) {
+            liveSession.close();
+            liveSession = null;
+          }
+
+          activeMcpCache = Array.isArray(msg.activeMcpTools) ? msg.activeMcpTools : [];
+          latestTelemetryCache = msg.systemTelemetry ?? null;
+          latestCognitiveMode = msg.cognitiveMode || 'balanced';
+          latestOpenPriority = msg.openRoutingPriority || 'open_ceiling_first';
+          latestPreferredFamily = msg.preferredOpenFamily || 'auto';
+          latestCrossReview = msg.crossReviewEnabled !== false;
+          latestRankings = Array.isArray(msg.modelRankings) ? msg.modelRankings : [];
+
+          const voiceName =
+            typeof msg.voiceName === 'string' && msg.voiceName.trim() ? msg.voiceName.trim() : 'Charon';
+          const silenceMs = getSilenceDurationMs(msg.vadSensitivity);
+
+          const sysInst = buildSystemInstruction({
+            agentConnected: Boolean(msg.agentConnected),
+            browserFolderName: msg.browserFolderName ?? null,
+            systemTelemetry: latestTelemetryCache,
+            personalityMode: msg.personalityMode,
+            cognitiveMode: latestCognitiveMode,
+            memoriesSummary: msg.memoriesSummary,
+            recallContext: msg.recallContext,
+            skillsSummary: msg.skillsSummary,
+            activeMcpTools: activeMcpCache,
+            pendingEvolutionsSummary: msg.pendingEvolutionsSummary,
+            pendingActionsSummary: msg.pendingActionsSummary,
+            isLiveVoice: true,
+          });
+
+          liveSession = await liveAi.live.connect({
+            model: 'gemini-4-live',
+            config: {
+              responseModalities: [Modality.AUDIO],
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              realtimeInputConfig: {
+                automaticActivityDetection: {
+                  disabled: false,
+                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                  prefixPaddingMs: 260,
+                  silenceDurationMs: silenceMs,
+                },
+                activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+              },
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
+              tools: [{ functionDeclarations: LIVE_TOOLS }],
+              systemInstruction: sysInst,
+            },
+            callbacks: {
+              onopen: () => {
+                sendSafe({ type: 'ready' });
+              },
+              onmessage: (message: LiveServerMessage) => {
+                const content = message.serverContent;
+
+                if (content?.interrupted) {
+                  sendSafe({ type: 'interrupted' });
+                }
+
+                if (content?.inputTranscription?.text) {
+                  const heard = content.inputTranscription.text;
+                  sendSafe({
+                    type: 'input_transcript',
+                    text: heard,
+                  });
+
+                  if (CONFIRM_VOICE_REGEX.test(heard)) {
+                    sendSafe({ type: 'verbal_confirmation', transcript: heard });
+                  }
+
+                  if (!isHoldPaused && HOLD_TRIGGER_REGEX.test(heard)) {
+                    isHoldPaused = true;
+                    sendSafe({ type: 'hold_state', paused: true });
+                  } else if (isHoldPaused && RESUME_TRIGGER_REGEX.test(heard)) {
+                    isHoldPaused = false;
+                    sendSafe({ type: 'hold_state', paused: false });
+                    if (liveSession) {
+                      liveSession.sendRealtimeInput({
+                        text: lastOutputBuffer
+                          ? `[SISTEMA] O usuário pediu para continuar. Retome naturalmente a partir do raciocínio anterior: "${lastOutputBuffer.slice(-300)}"`
+                          : '[SISTEMA] O usuário liberou a fala. Pode continuar.',
+                      });
+                    }
+                  }
+                }
+
+                if (content?.outputTranscription?.text) {
+                  lastOutputBuffer = (lastOutputBuffer + ' ' + content.outputTranscription.text).slice(-600);
+                  sendSafe({
+                    type: 'output_transcript',
+                    text: content.outputTranscription.text,
+                  });
+                }
+
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data && !isHoldPaused) {
+                    sendSafe({
+                      type: 'audio',
+                      data: part.inlineData.data,
+                    });
+                  }
+                }
+
+                if (content?.interactionStatus === InteractionStatus.IN_PROGRESS) {
+                  sendSafe({ type: 'status', status: 'thinking' });
+                } else if (content?.interactionStatus === InteractionStatus.IDLE) {
+                  sendSafe({ type: 'status', status: 'idle' });
+                }
+
+                const calls = message.toolCall?.functionCalls ?? [];
+                if (calls.length > 0 && liveSession) {
+                  void (async () => {
+                    const responses: Array<{ id?: string; name?: string; response: Record<string, unknown> }> =
+                      [];
+                    for (const fc of calls) {
+                      const args = (fc.args ?? {}) as Record<string, unknown>;
+                      if (fc.name === 'save_cerebro_memory') {
+                        sendSafe({
+                          type: 'cerebro_memory_add',
+                          memory: {
+                            category: String(args.category || 'preference'),
+                            title: String(args.title || 'Lembrança'),
+                            content: String(args.content || ''),
+                            sourceUrl: args.sourceUrl ? String(args.sourceUrl) : undefined,
+                          },
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: { saved: true, message: 'Memória salva no Cérebro.' },
+                        });
+                      } else if (fc.name === 'schedule_reminder') {
+                        const reminder = buildReminderFromArgs(args);
+                        sendSafe({
+                          type: 'schedule_reminder',
+                          reminder,
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            scheduled: true,
+                            title: reminder.title,
+                            notifyAtIso: reminder.notifyAtIso,
+                            message: 'Lembrete salvo com aviso automático com 2 horas de antecedência.',
+                          },
+                        });
+                      } else if (fc.name === 'dispatch_background_task') {
+                        const kindRaw = String(args.kind || 'chat_heavy');
+                        const allowedKind =
+                          kindRaw === 'music_composition' ||
+                          kindRaw === 'studio_deliverable' ||
+                          kindRaw === 'reverse_engineering' ||
+                          kindRaw === 'research_deep'
+                            ? kindRaw
+                            : 'chat_heavy';
+                        const jobTitle = String(args.title || 'Tarefa em Segundo Plano').slice(0, 100);
+                        const jobPrompt = String(args.prompt || jobTitle);
+                        const job = dispatchBackgroundJob({
+                          kind: allowedKind,
+                          title: jobTitle,
+                          initialStatusText: 'Executando em segundo plano mantendo voz livre...',
+                          runner: async ({ signal, updateProgress }) => {
+                            if (allowedKind === 'music_composition') {
+                              updateProgress(25, 'Compondo letra completa, métrica e arranjo musical...');
+                              const mus = await generateMusicCompositionDeliverable({
+                                geminiClient: getGeminiClient(),
+                                prompt: jobPrompt,
+                                crossReviewEnabled: latestCrossReview,
+                                invokeDistinctReviewer,
+                              });
+                              const lyrics = mus.deliverable.musicSpec?.fullLyrics || mus.summary;
+                              return {
+                                replyText: `${mus.deliverable.title}\n\n[BLOCO COPIÁVEL: Letra Completa]\n${lyrics}\n[/BLOCO COPIÁVEL]`,
+                                deliverable: mus.deliverable,
+                                providerLabel: 'Estúdio Musical Jarvis (Pista 2)',
+                                crossReview: mus.crossReview,
+                              };
+                            }
+                            updateProgress(35, 'Processando geração detalhada em segundo plano...');
+                            const routed = await routeCognitiveChat({
+                              messages: [{ role: 'user', text: jobPrompt }],
+                              systemInstruction: buildSystemInstruction({
+                                agentConnected: Boolean(latestTelemetryCache),
+                                systemTelemetry: latestTelemetryCache,
+                                cognitiveMode: latestCognitiveMode,
+                                isLiveVoice: false,
+                              }),
+                              tools: CHAT_TOOLS,
+                              cognitiveMode: latestCognitiveMode,
+                              openRoutingPriority: latestOpenPriority,
+                              preferredOpenFamily: latestPreferredFamily,
+                              crossReviewEnabled: latestCrossReview,
+                              modelRankings: latestRankings,
+                              externalSignal: signal,
+                            });
+                            let deliv: StudioDeliverable | undefined;
+                            for (const callItem of routed.functionCalls) {
+                              if (callItem.name === 'deliver_studio_artifact') {
+                                deliv = buildStudioDeliverableFromArgs(
+                                  (callItem.args ?? {}) as Record<string, unknown>
+                                );
+                              }
+                            }
+                            return {
+                              replyText: routed.replyText || deliv?.summary || 'Concluído em segundo plano.',
+                              deliverable: deliv,
+                              providerLabel: routed.providerLabel,
+                              crossReview: routed.crossReview,
+                              sources: routed.sources,
+                            };
+                          },
+                        });
+                        sendSafe({ type: 'job_dispatch', job });
+                        const unsub = subscribeBackgroundJob(job.id, (updated) => {
+                          if (updated.status === 'completed') {
+                            sendSafe({ type: 'job_completed', job: updated });
+                            if (!isClosing && liveSession) {
+                              liveSession.sendRealtimeInput({
+                                text: `[SISTEMA] A tarefa "${updated.title}" terminou em segundo plano e já está na tela com blocos copiáveis. Avise o usuário naturalmente em 1 frase curta.`,
+                              });
+                            }
+                          } else if (updated.status === 'failed') {
+                            sendSafe({ type: 'job_failed', job: updated });
+                            if (!isClosing && liveSession) {
+                              liveSession.sendRealtimeInput({
+                                text: `[SISTEMA] A tarefa "${updated.title}" falhou: ${updated.error || 'erro interno'}. Avise o usuário de forma natural.`,
+                              });
+                            }
+                          } else {
+                            sendSafe({ type: 'job_progress', job: updated });
+                          }
+                        });
+                        jobUnsubs.push(unsub);
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            dispatched: true,
+                            jobId: job.id,
+                            title: job.title,
+                            message: 'Iniciado em segundo plano (Pista 2). Confirme rapidamente em < 1s e continue conversando.',
+                          },
+                        });
+                      } else if (fc.name === 'deliver_studio_artifact') {
+                        const deliverable = buildStudioDeliverableFromArgs(args);
+                        sendSafe({
+                          type: 'studio_deliverable',
+                          deliverable,
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            delivered: true,
+                            title: deliverable.title,
+                            message: 'Prévia interativa aberta no Estúdio Visual do usuário.',
+                          },
+                        });
+                      } else if (fc.name === 'inspect_target_url') {
+                        try {
+                          const report = await inspectTargetUrlDeep(String(args.url || ''));
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: true,
+                              report: report.rawSummaryText.slice(0, 3500),
+                            },
+                          });
+                        } catch (err) {
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: false,
+                              error: err instanceof Error ? err.message : 'Falha na inspeção da URL.',
+                            },
+                          });
+                        }
+                      } else if (fc.name === 'analyze_hype_radar') {
+                        try {
+                          const ai = getGeminiClient();
+                          const hypeResp = await ai.models.generateContent({
+                            model: 'gemini-3.5-flash-lite',
+                            contents: `Resuma tendências em alta vs. saturadas em ${String(args.region || 'Brasil e Global')} para "${String(args.topic || '')}".`,
+                            config: { tools: [{ googleSearch: {} }] },
+                          });
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: { ok: true, summary: (hypeResp.text || '').slice(0, 2200) },
+                          });
+                        } catch {
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: { ok: false, error: 'Radar de Hype indisponível no momento.' },
+                          });
+                        }
+                      } else if (fc.name === 'propose_autonomous_mission') {
+                        const mission = mapToolCallToMission(
+                          { id: fc.id, args },
+                          3,
+                          latestTelemetryCache
+                        );
+                        sendSafe({
+                          type: 'proposed_mission',
+                          mission,
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            queued: true,
+                            title: mission.title,
+                            message:
+                              'Missão enviada para Concessão. Pergunte naturalmente: "Senhor, você permite esta ação?"',
+                          },
+                        });
+                      } else if (fc.name === 'search_best_product_deal') {
+                        try {
+                          const dealRes = await searchBestProductDeals({
+                            geminiClient: getGeminiClient(),
+                            query: String(args.query || ''),
+                            locationHint: String(args.locationHint || 'Campo Maior - PI'),
+                          });
+                          const deals = [
+                            ...(dealRes.bestOption ? [dealRes.bestOption] : []),
+                            ...dealRes.alternatives,
+                          ];
+                          sendSafe({
+                            type: 'shopping_deals',
+                            query: dealRes.query,
+                            locationHint: dealRes.locationHint,
+                            deals,
+                            copyBlock: dealRes.copyBlock,
+                            summary: dealRes.comparisonSummary,
+                          });
+                          if (dealRes.bestOption && args.autoOpenBest !== false) {
+                            const openProposal = mapToolCallToProposalWithAdvice(
+                              {
+                                id: `${fc.id || 'shop'}_open`,
+                                name: 'propose_browser_youtube',
+                                args: {
+                                  action: 'open_url',
+                                  queryOrUrl: dealRes.bestOption.url,
+                                  summary: `Abrir oferta verificada (${dealRes.bestOption.store} · ${dealRes.bestOption.priceText}) no Chrome.`,
+                                },
+                              },
+                              activeMcpCache,
+                              latestTelemetryCache
+                            );
+                            sendSafe({ type: 'proposed_action', action: openProposal });
+                          }
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: true,
+                              summary: dealRes.comparisonSummary,
+                              bestOption: dealRes.bestOption,
+                              verifiedCount: deals.length,
+                            },
+                          });
+                        } catch (shopErr) {
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: false,
+                              error:
+                                shopErr instanceof Error
+                                  ? shopErr.message
+                                  : 'Falha ao buscar preços verificados.',
+                            },
+                          });
+                        }
+                      } else {
+                        const rawProposal = mapToolCallToProposalWithAdvice(
+                          { id: fc.id, name: fc.name, args },
+                          activeMcpCache,
+                          latestTelemetryCache
+                        );
+                        const [proposal] = await enrichProposedActionsWithYouTube([rawProposal]);
+                        sendSafe({
+                          type: 'proposed_action',
+                          action: proposal,
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            queued: true,
+                            autoExecute: Boolean(proposal.autoExecute),
+                            title: proposal.title,
+                            summary: proposal.summary,
+                            message: proposal.autoExecute
+                              ? 'Ação liberada pela política automática configurada pelo operador.'
+                              : 'Ação enviada para Concessão. Explique por voz O QUÊ você vai fazer e POR QUE vai fazer antes de agir, e pergunte: "Senhor, você permite esta ação?"',
+                          },
+                        });
+                      }
+                    }
+                    liveSession?.sendToolResponse({ functionResponses: responses });
+                  })();
+                }
+              },
+              onerror: (err) => {
+                if (!isClosing) {
+                  const errMsg = err instanceof Error ? err.message : 'Erro na sessão de voz ao vivo.';
+                  console.warn('Erro na sessão Live API:', errMsg);
+                  sendSafe({ type: 'error', error: errMsg });
+                }
+              },
+              onclose: () => {
+                if (!isClosing) {
+                  sendSafe({ type: 'closed' });
+                }
+              },
+            },
+          });
+          return;
+        }
+
+        if (!liveSession) return;
+
+        if (msg.type === 'hold_pause') {
+          isHoldPaused = true;
+          sendSafe({ type: 'hold_state', paused: true });
+          return;
+        }
+
+        if (msg.type === 'hold_resume') {
+          isHoldPaused = false;
+          sendSafe({ type: 'hold_state', paused: false });
+          liveSession.sendRealtimeInput({
+            text: lastOutputBuffer
+              ? `[SISTEMA] Retome de forma natural sua fala anterior a partir de: "${lastOutputBuffer.slice(-300)}"`
+              : '[SISTEMA] Pode continuar normalmente.',
+          });
+          return;
+        }
+
+        if (msg.type === 'proactive_alert' && typeof msg.text === 'string' && msg.text.trim()) {
+          liveSession.sendRealtimeInput({ text: msg.text.trim() });
+          return;
+        }
+
+        if (msg.type === 'audio' && typeof msg.audio === 'string') {
+          liveSession.sendRealtimeInput({
+            audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
+          });
+        } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+          isHoldPaused = false;
+          liveSession.sendRealtimeInput({ text: msg.text.trim() });
+        } else if (msg.type === 'action_result' && msg.actionTitle) {
+          const summary =
+            msg.decision === 'denied'
+              ? `[SISTEMA] O usuário negou a ação "${msg.actionTitle}".`
+              : msg.decision === 'failed'
+                ? `[SISTEMA] A ação "${msg.actionTitle}" falhou: ${String(msg.output || '')}`
+                : `[SISTEMA] A ação "${msg.actionTitle}" foi concluída. Resultado: ${String(msg.output || '').slice(0, 1200)}`;
+          liveSession.sendRealtimeInput({ text: summary });
+        } else if (msg.type === 'context_update') {
+          if (Array.isArray(msg.activeMcpTools)) {
+            activeMcpCache = msg.activeMcpTools;
+          }
+          if (msg.systemTelemetry !== undefined) {
+            latestTelemetryCache = msg.systemTelemetry ?? null;
+          }
+          liveSession.sendContextUpdate({
+            systemInstruction: buildSystemInstruction({
+              agentConnected: Boolean(msg.agentConnected),
+              browserFolderName: msg.browserFolderName ?? null,
+              systemTelemetry: latestTelemetryCache,
+              personalityMode: msg.personalityMode,
+              cognitiveMode: msg.cognitiveMode || 'balanced',
+              memoriesSummary: msg.memoriesSummary,
+              recallContext: msg.recallContext,
+              skillsSummary: msg.skillsSummary,
+              activeMcpTools: activeMcpCache,
+              pendingEvolutionsSummary: msg.pendingEvolutionsSummary,
+              pendingActionsSummary: msg.pendingActionsSummary,
+              isLiveVoice: true,
+            }),
+          });
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Erro ao processar mensagem de voz.';
+        sendSafe({ type: 'error', error: errMsg });
+      }
+    });
+
+    clientWs.on('close', () => {
+      isClosing = true;
+      for (const unsub of jobUnsubs) {
+        try {
+          unsub();
+        } catch {
+          // Ignora
+        }
+      }
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // Sessao ja encerrada
+        }
+        liveSession = null;
+      }
+    });
+  });
+}
