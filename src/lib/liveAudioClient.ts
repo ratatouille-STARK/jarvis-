@@ -67,12 +67,46 @@ export interface MicCaptureHandle {
   stop: () => void;
 }
 
+const TARGET_MIC_SAMPLE_RATE = 16000;
+const TARGET_FRAME_SAMPLES = 640; // 40ms @ 16kHz — baixa latência e taxa estável no WebSocket
+
+function resampleLinear(input: Float32Array, fromRate: number, toRate: number): Float32Array {
+  if (!fromRate || fromRate === toRate || input.length === 0) return input;
+  const ratio = fromRate / toRate;
+  const outLength = Math.max(1, Math.round(input.length / ratio));
+  const output = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const srcIdx = i * ratio;
+    const lo = Math.floor(srcIdx);
+    const hi = Math.min(input.length - 1, lo + 1);
+    const frac = srcIdx - lo;
+    output[i] = input[lo] * (1 - frac) + input[hi] * frac;
+  }
+  return output;
+}
+
+function createFrameBatcher(fromRate: number, onChunk: (samples: Float32Array) => void) {
+  let pending: number[] = [];
+  return (raw: Float32Array) => {
+    const resampled = resampleLinear(raw, fromRate, TARGET_MIC_SAMPLE_RATE);
+    for (let i = 0; i < resampled.length; i++) {
+      pending.push(resampled[i]);
+    }
+    while (pending.length >= TARGET_FRAME_SAMPLES) {
+      const frame = Float32Array.from(pending.slice(0, TARGET_FRAME_SAMPLES));
+      pending = pending.slice(TARGET_FRAME_SAMPLES);
+      onChunk(frame);
+    }
+  };
+}
+
 export async function createMicCapture(
   audioCtx: AudioContext,
   stream: MediaStream,
   onChunk: (samples: Float32Array) => void
 ): Promise<MicCaptureHandle> {
   const source = audioCtx.createMediaStreamSource(stream);
+  const pushSamples = createFrameBatcher(audioCtx.sampleRate, onChunk);
 
   if (audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
     const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
@@ -83,7 +117,7 @@ export async function createMicCapture(
       const silentGain = audioCtx.createGain();
       silentGain.gain.value = 0;
       workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
-        if (ev.data) onChunk(ev.data);
+        if (ev.data) pushSamples(ev.data);
       };
       source.connect(workletNode);
       workletNode.connect(silentGain);
@@ -112,7 +146,7 @@ export async function createMicCapture(
   const silentGain = audioCtx.createGain();
   silentGain.gain.value = 0;
   processor.onaudioprocess = (e) => {
-    onChunk(e.inputBuffer.getChannelData(0));
+    pushSamples(e.inputBuffer.getChannelData(0));
   };
   source.connect(processor);
   processor.connect(silentGain);

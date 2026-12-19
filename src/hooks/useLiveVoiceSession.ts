@@ -155,14 +155,43 @@ export function useLiveVoiceSession({
   const voiceListenPolicyRef = useRef<VoiceListenPolicy>(voiceListenPolicy);
   const announcedEvolutionIdsRef = useRef<Set<string>>(new Set());
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const healthyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptsRef = useRef(0);
   const nextReconnectAllowedAtRef = useRef(0);
   const startInFlightRef = useRef(false);
+  const activeSessionTokenRef = useRef(0);
   const intentionalStopReasonRef = useRef<'manual' | 'idle_standby' | 'config_error' | null>(null);
   const webLockReleaseRef = useRef<(() => void) | null>(null);
   const webLockAcquireActiveRef = useRef(false);
-  const bargeInFramesRef = useRef(0);
-  const bargeInIgnoreAudioUntilRef = useRef(0);
+  const serverTurnActiveRef = useRef(false);
+  const speakingEndTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushTranscriptsRef = useRef<() => void>(() => {});
+
+  const messagesRef = useRef(messages);
+  const memoriesRef = useRef(memories);
+  const episodesRef = useRef(episodes);
+  const skillsRef = useRef(skills);
+  const evolutionProposalsRef = useRef(evolutionProposals);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
+    memoriesRef.current = memories;
+  }, [memories]);
+
+  useEffect(() => {
+    episodesRef.current = episodes;
+  }, [episodes]);
+
+  useEffect(() => {
+    skillsRef.current = skills;
+  }, [skills]);
+
+  useEffect(() => {
+    evolutionProposalsRef.current = evolutionProposals;
+  }, [evolutionProposals]);
 
   useEffect(() => {
     voiceStateRef.current = voiceState;
@@ -219,9 +248,18 @@ export function useLiveVoiceSession({
     return () => clearInterval(keepAliveTimer);
   }, [voiceState]);
 
+  const clearSpeakingEndTimer = useCallback(() => {
+    if (speakingEndTimerRef.current) {
+      clearTimeout(speakingEndTimerRef.current);
+      speakingEndTimerRef.current = null;
+    }
+  }, []);
+
   const stopPlaybackQueue = useCallback(() => {
+    clearSpeakingEndTimer();
     for (const src of activeSourcesRef.current) {
       try {
+        src.onended = null;
         src.stop();
       } catch {
         // Fonte ja encerrada
@@ -231,16 +269,32 @@ export function useLiveVoiceSession({
     const outCtx = outputAudioCtxRef.current;
     nextStartTimeRef.current = outCtx ? outCtx.currentTime : 0;
     outputLevelRef.current = 0;
-  }, []);
+  }, [clearSpeakingEndTimer]);
 
-  const triggerLocalBargeIn = useCallback(() => {
-    bargeInFramesRef.current = 0;
-    bargeInIgnoreAudioUntilRef.current = Date.now() + 450;
-    stopPlaybackQueue();
-    const nextVisual = isHoldPausedRef.current ? 'paused' : 'listening';
-    voiceStateRef.current = nextVisual;
-    setVoiceState(nextVisual);
-  }, [stopPlaybackQueue]);
+  const scheduleSpeakingToListening = useCallback(
+    (delayMs: number) => {
+      clearSpeakingEndTimer();
+      speakingEndTimerRef.current = setTimeout(() => {
+        speakingEndTimerRef.current = null;
+        if (
+          activeSourcesRef.current.size === 0 &&
+          wsRef.current &&
+          wsRef.current.readyState === WebSocket.OPEN &&
+          voiceStateRef.current !== 'disconnected' &&
+          voiceStateRef.current !== 'standby_wake' &&
+          voiceStateRef.current !== 'connecting'
+        ) {
+          serverTurnActiveRef.current = false;
+          const nextState = isHoldPausedRef.current ? 'paused' : 'listening';
+          if (voiceStateRef.current !== nextState) {
+            voiceStateRef.current = nextState;
+            setVoiceState(nextState);
+          }
+        }
+      }, delayMs);
+    },
+    [clearSpeakingEndTimer, wsRef]
+  );
 
   const stopLocalWakeStandby = useCallback(() => {
     if (wakeListenerRef.current) {
@@ -254,9 +308,17 @@ export function useLiveVoiceSession({
   }, []);
 
   const stopLiveAudioResourcesOnly = useCallback(() => {
+    if (healthyTimerRef.current) {
+      clearTimeout(healthyTimerRef.current);
+      healthyTimerRef.current = null;
+    }
+    try {
+      flushTranscriptsRef.current();
+    } catch {
+      // Ignora
+    }
     stopPlaybackQueue();
-    bargeInFramesRef.current = 0;
-    bargeInIgnoreAudioUntilRef.current = 0;
+    serverTurnActiveRef.current = false;
     if (micCaptureRef.current) {
       micCaptureRef.current.stop();
       micCaptureRef.current = null;
@@ -291,9 +353,14 @@ export function useLiveVoiceSession({
     (manual = false, reason?: 'manual' | 'idle_standby' | 'config_error') => {
       manualVoiceStopRef.current = manual;
       intentionalStopReasonRef.current = manual ? 'manual' : reason || 'idle_standby';
+      activeSessionTokenRef.current += 1;
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
+      }
+      if (healthyTimerRef.current) {
+        clearTimeout(healthyTimerRef.current);
+        healthyTimerRef.current = null;
       }
       if (manual) {
         reconnectAttemptsRef.current = 0;
@@ -313,6 +380,10 @@ export function useLiveVoiceSession({
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
       }
+      if (healthyTimerRef.current) {
+        clearTimeout(healthyTimerRef.current);
+        healthyTimerRef.current = null;
+      }
       if (webLockReleaseRef.current) {
         webLockReleaseRef.current();
         webLockReleaseRef.current = null;
@@ -322,48 +393,61 @@ export function useLiveVoiceSession({
     };
   }, [stopLocalWakeStandby, stopLiveAudioResourcesOnly]);
 
-  const schedulePcmPlayback = useCallback((base64Pcm: string) => {
-    if (isHoldPausedRef.current) return;
-    if (Date.now() < bargeInIgnoreAudioUntilRef.current) return;
-    const ctx = outputAudioCtxRef.current;
-    if (!ctx) return;
+  const schedulePcmPlayback = useCallback(
+    (base64Pcm: string) => {
+      if (isHoldPausedRef.current) return;
+      const ctx = outputAudioCtxRef.current;
+      if (!ctx) return;
 
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
-    }
-
-    const floatSamples = pcm16Base64ToFloat32(base64Pcm);
-    if (floatSamples.length === 0) return;
-
-    outputLevelRef.current = Math.max(outputLevelRef.current * 0.4, computeRmsLevel(floatSamples));
-    voiceStateRef.current = 'speaking';
-    setVoiceState('speaking');
-
-    const buffer = ctx.createBuffer(1, floatSamples.length, 24000);
-    buffer.getChannelData(0).set(floatSamples);
-
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-
-    const now = ctx.currentTime;
-    const startAt = Math.max(now + 0.015, nextStartTimeRef.current);
-    source.start(startAt);
-    nextStartTimeRef.current = startAt + buffer.duration;
-
-    activeSourcesRef.current.add(source);
-    source.onended = () => {
-      activeSourcesRef.current.delete(source);
-      if (activeSourcesRef.current.size === 0) {
-        outputLevelRef.current = 0;
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          const nextState = isHoldPausedRef.current ? 'paused' : 'listening';
-          voiceStateRef.current = nextState;
-          setVoiceState(nextState);
-        }
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
       }
-    };
-  }, [wsRef]);
+
+      const floatSamples = pcm16Base64ToFloat32(base64Pcm);
+      if (floatSamples.length === 0) return;
+
+      // Cancela qualquer retorno pendente para 'listening' — mantém fala contínua sem piscar
+      clearSpeakingEndTimer();
+      serverTurnActiveRef.current = true;
+      outputLevelRef.current = Math.max(outputLevelRef.current * 0.4, computeRmsLevel(floatSamples));
+      if (voiceStateRef.current !== 'speaking') {
+        voiceStateRef.current = 'speaking';
+        setVoiceState('speaking');
+      }
+
+      const buffer = ctx.createBuffer(1, floatSamples.length, 24000);
+      buffer.getChannelData(0).set(floatSamples);
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+
+      const now = ctx.currentTime;
+      let startAt: number;
+      if (activeSourcesRef.current.size === 0 || nextStartTimeRef.current <= now) {
+        // Jitter buffer inicial (140ms) ou recuperação suave de atraso de rede (80ms)
+        startAt = now + (activeSourcesRef.current.size === 0 ? 0.14 : 0.08);
+      } else {
+        // Fila ativa: encadeamento exato sem lacunas nem cortes
+        startAt = nextStartTimeRef.current;
+      }
+      source.start(startAt);
+      nextStartTimeRef.current = startAt + buffer.duration;
+
+      activeSourcesRef.current.add(source);
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        if (activeSourcesRef.current.size === 0) {
+          outputLevelRef.current = 0;
+          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+            // Segura o estado visual 'speaking' durante pequenas pausas entre chunks
+            scheduleSpeakingToListening(serverTurnActiveRef.current ? 950 : 220);
+          }
+        }
+      };
+    },
+    [clearSpeakingEndTimer, scheduleSpeakingToListening, wsRef]
+  );
 
   const toggleHoldPause = useCallback(() => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
@@ -389,6 +473,8 @@ export function useLiveVoiceSession({
         return;
       }
 
+      const sessionToken = activeSessionTokenRef.current + 1;
+      activeSessionTokenRef.current = sessionToken;
       startInFlightRef.current = true;
       manualVoiceStopRef.current = false;
       intentionalStopReasonRef.current = null;
@@ -396,9 +482,15 @@ export function useLiveVoiceSession({
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
       }
+      if (healthyTimerRef.current) {
+        clearTimeout(healthyTimerRef.current);
+        healthyTimerRef.current = null;
+      }
       stopLocalWakeStandby();
       setNeedsMicGesture(false);
       if (!isAutoReconnect) {
+        reconnectAttemptsRef.current = 0;
+        nextReconnectAllowedAtRef.current = 0;
         setUiNotice(null);
         setLiveInputSubtitle('');
         setLiveOutputSubtitle('');
@@ -407,15 +499,25 @@ export function useLiveVoiceSession({
       setVoiceState('connecting');
       lastLiveActivityRef.current = Date.now();
 
-      const scheduleBackgroundReconnect = () => {
+      const MAX_AUTO_RECONNECTS = 3;
+      const scheduleBackgroundReconnect = (disconnectDetail?: string) => {
+        if (sessionToken !== activeSessionTokenRef.current) return;
         if (manualVoiceStopRef.current || intentionalStopReasonRef.current !== null) {
           stopLiveAudioResourcesOnly();
           voiceStateRef.current = 'disconnected';
           setVoiceState('disconnected');
           return;
         }
-        const attempt = Math.min(reconnectAttemptsRef.current, 4);
-        const backoffMs = Math.min(2000, Math.round(500 * Math.pow(1.45, attempt)));
+        if (reconnectAttemptsRef.current >= MAX_AUTO_RECONNECTS) {
+          const detail = disconnectDetail ? ` (${disconnectDetail})` : '';
+          setUiNotice(
+            `A chamada de voz ao vivo desconectou repetidamente${detail}. Clique em "Falar Agora" para reconectar.`
+          );
+          stopLiveVoice(false, 'config_error');
+          return;
+        }
+        const attempt = reconnectAttemptsRef.current;
+        const backoffMs = Math.min(3000, Math.round(700 * Math.pow(2, attempt)));
         reconnectAttemptsRef.current += 1;
         nextReconnectAllowedAtRef.current = Date.now() + backoffMs;
 
@@ -424,12 +526,18 @@ export function useLiveVoiceSession({
         setVoiceState('connecting');
 
         if (!navigator.onLine) {
+          setUiNotice('Sem conexão com a internet. A voz retomará quando a rede voltar.');
           return;
         }
         if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = setTimeout(() => {
           reconnectTimerRef.current = null;
-          if (!manualVoiceStopRef.current && intentionalStopReasonRef.current === null && !wsRef.current) {
+          if (
+            sessionToken === activeSessionTokenRef.current &&
+            !manualVoiceStopRef.current &&
+            intentionalStopReasonRef.current === null &&
+            !wsRef.current
+          ) {
             void startLiveVoice(undefined, true);
           }
         }, backoffMs);
@@ -443,22 +551,52 @@ export function useLiveVoiceSession({
             autoGainControl: true,
           },
         });
+        if (sessionToken !== activeSessionTokenRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         mediaStreamRef.current = stream;
 
         const inputCtx = new AudioContext({ sampleRate: 16000 });
         const outputCtx = new AudioContext({ sampleRate: 24000 });
         await inputCtx.resume();
         await outputCtx.resume();
+        if (sessionToken !== activeSessionTokenRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          inputCtx.close().catch(() => {});
+          outputCtx.close().catch(() => {});
+          return;
+        }
         inputAudioCtxRef.current = inputCtx;
         outputAudioCtxRef.current = outputCtx;
 
+        const latestMsgs = messagesRef.current;
         const lastTopic =
-          messages
+          latestMsgs
             .filter((m) => m.id !== 'msg_welcome')
             .slice(-3)
             .map((m) => m.text)
             .join(' ') || 'contexto geral';
-        const recall = await retrieveRelevantRecall(lastTopic, memories, episodes, skills);
+
+        const recallFallback = {
+          memoriesSummary: latestContextRef.current.memoriesSummary || '',
+          recallContext: '',
+          skillsSummary: latestContextRef.current.skillsSummary || '',
+        };
+        const recall = await Promise.race([
+          retrieveRelevantRecall(
+            lastTopic,
+            memoriesRef.current,
+            episodesRef.current,
+            skillsRef.current
+          ).catch(() => recallFallback),
+          new Promise<typeof recallFallback>((resolve) =>
+            setTimeout(() => resolve(recallFallback), 1200)
+          ),
+        ]);
+        if (sessionToken !== activeSessionTokenRef.current) {
+          return;
+        }
 
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(`${proto}//${window.location.host}/live`);
@@ -468,37 +606,41 @@ export function useLiveVoiceSession({
         let pendingModelTranscript = '';
 
         const flushTranscripts = () => {
+          const batch: ChatMessage[] = [];
+          const nowIso = new Date().toISOString();
+          const ts = Date.now();
           if (pendingUserTranscript.trim()) {
             const txt = pendingUserTranscript.trim();
             pendingUserTranscript = '';
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `msg_${Date.now()}_lu`,
-                role: 'user',
-                text: txt,
-                timestamp: new Date().toISOString(),
-                isLiveTranscript: true,
-              },
-            ]);
+            setLiveInputSubtitle('');
+            batch.push({
+              id: `msg_${ts}_lu`,
+              role: 'user',
+              text: txt,
+              timestamp: nowIso,
+              isLiveTranscript: true,
+            });
           }
           if (pendingModelTranscript.trim()) {
             const txt = pendingModelTranscript.trim();
             pendingModelTranscript = '';
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `msg_${Date.now()}_lm`,
-                role: 'model',
-                text: txt,
-                timestamp: new Date().toISOString(),
-                isLiveTranscript: true,
-              },
-            ]);
+            setLiveOutputSubtitle('');
+            batch.push({
+              id: `msg_${ts + 1}_lm`,
+              role: 'model',
+              text: txt,
+              timestamp: nowIso,
+              isLiveTranscript: true,
+            });
+          }
+          if (batch.length > 0) {
+            setMessages((prev) => [...prev, ...batch]);
           }
         };
+        flushTranscriptsRef.current = flushTranscripts;
 
         ws.onopen = () => {
+          if (sessionToken !== activeSessionTokenRef.current) return;
           const ctx = latestContextRef.current as Record<string, unknown>;
           const ctxDialogue = Array.isArray(ctx.recentDialogue)
             ? (ctx.recentDialogue as Array<{ role: 'user' | 'model'; text: string }>)
@@ -506,7 +648,7 @@ export function useLiveVoiceSession({
           const recentDialogue =
             ctxDialogue && ctxDialogue.length > 0
               ? ctxDialogue.slice(-15)
-              : messages
+              : messagesRef.current
                   .filter((m) => m.id !== 'msg_welcome' && typeof m.text === 'string' && m.text.trim().length > 0)
                   .slice(-15)
                   .map((m) => ({ role: m.role, text: m.text }));
@@ -516,7 +658,7 @@ export function useLiveVoiceSession({
           const pendingEvolutionsList =
             ctxPendingEvos !== null
               ? ctxPendingEvos
-              : evolutionProposals
+              : evolutionProposalsRef.current
                   .filter((e) => e.status === 'pending')
                   .map((e) => ({
                     id: e.id,
@@ -546,6 +688,7 @@ export function useLiveVoiceSession({
         };
 
         ws.onmessage = async (event) => {
+          if (sessionToken !== activeSessionTokenRef.current) return;
           const msg = JSON.parse(event.data as string) as {
             type?: string;
             data?: string;
@@ -553,6 +696,9 @@ export function useLiveVoiceSession({
             status?: string;
             paused?: boolean;
             error?: string;
+            fatal?: boolean;
+            code?: number;
+            reason?: string;
             transcript?: string;
             action?: ProposedAction;
             awaitActionId?: string;
@@ -582,50 +728,42 @@ export function useLiveVoiceSession({
           };
 
           if (msg.type === 'ready') {
-            reconnectAttemptsRef.current = 0;
-            nextReconnectAllowedAtRef.current = 0;
-            bargeInFramesRef.current = 0;
-            bargeInIgnoreAudioUntilRef.current = 0;
+            if (healthyTimerRef.current) clearTimeout(healthyTimerRef.current);
+            // Só zera o contador de reconexões depois de 8s estável (impede loop infinito de connect->drop)
+            healthyTimerRef.current = setTimeout(() => {
+              if (sessionToken === activeSessionTokenRef.current && wsRef.current === ws) {
+                reconnectAttemptsRef.current = 0;
+                nextReconnectAllowedAtRef.current = 0;
+              }
+            }, 8000);
+            serverTurnActiveRef.current = false;
+            clearSpeakingEndTimer();
             lastLiveActivityRef.current = Date.now();
             lastActivityAtRef.current = Date.now();
             voiceStateRef.current = 'listening';
             setVoiceState('listening');
             micCaptureRef.current = await createMicCapture(inputCtx, stream, (channel) => {
-              if (ws.readyState !== WebSocket.OPEN) return;
+              if (ws.readyState !== WebSocket.OPEN || sessionToken !== activeSessionTokenRef.current) return;
               const rms = computeRmsLevel(channel);
               inputLevelRef.current = rms;
-              if (rms > 0.025) {
+              if (rms > 0.035) {
                 lastLiveActivityRef.current = Date.now();
                 lastActivityAtRef.current = Date.now();
               }
 
-              // Barge-In em tempo real (<100ms): se o operador começar a falar enquanto o Jarvis fala,
-              // interrompe a fila de áudio local imediatamente antes mesmo da resposta de interrupção do servidor.
-              if (
-                !isHoldPausedRef.current &&
-                (voiceStateRef.current === 'speaking' || activeSourcesRef.current.size > 0)
-              ) {
-                if (rms >= 0.30) {
-                  triggerLocalBargeIn();
-                } else if (rms >= 0.20) {
-                  bargeInFramesRef.current += 1;
-                  if (bargeInFramesRef.current >= 2) {
-                    triggerLocalBargeIn();
-                  }
-                } else if (rms < 0.14) {
-                  bargeInFramesRef.current = 0;
-                }
-              } else {
-                bargeInFramesRef.current = 0;
+              // Evita enfileirar áudio velho se a rede oscilar momentaneamente
+              if (ws.bufferedAmount > 256 * 1024) return;
+              try {
+                const base64 = float32ToPcm16Base64(channel);
+                ws.send(JSON.stringify({ type: 'audio', audio: base64 }));
+              } catch {
+                // Ignora envio se o socket fechou durante o frame
               }
-
-              const base64 = float32ToPcm16Base64(channel);
-              ws.send(JSON.stringify({ type: 'audio', audio: base64 }));
             });
             if (initialWakeTrailingText && initialWakeTrailingText.trim().length > 1) {
               ws.send(JSON.stringify({ type: 'text', text: initialWakeTrailingText.trim() }));
             } else if (!isAutoReconnect) {
-              const pendingEvos = evolutionProposals.filter((e) => e.status === 'pending');
+              const pendingEvos = evolutionProposalsRef.current.filter((e) => e.status === 'pending');
               const unannounced = pendingEvos.filter((e) => !announcedEvolutionIdsRef.current.has(e.id));
               if (unannounced.length > 0) {
                 unannounced.forEach((e) => announcedEvolutionIdsRef.current.add(e.id));
@@ -647,6 +785,7 @@ export function useLiveVoiceSession({
             setIsHoldPaused(paused);
             lastLiveActivityRef.current = Date.now();
             if (paused) {
+              serverTurnActiveRef.current = false;
               stopPlaybackQueue();
               voiceStateRef.current = 'paused';
               setVoiceState('paused');
@@ -665,9 +804,9 @@ export function useLiveVoiceSession({
 
           if (msg.type === 'interrupted') {
             lastLiveActivityRef.current = Date.now();
-            bargeInIgnoreAudioUntilRef.current = 0;
-            bargeInFramesRef.current = 0;
+            serverTurnActiveRef.current = false;
             stopPlaybackQueue();
+            flushTranscripts();
             const nextState = isHoldPausedRef.current ? 'paused' : 'listening';
             voiceStateRef.current = nextState;
             setVoiceState(nextState);
@@ -682,7 +821,6 @@ export function useLiveVoiceSession({
           if (msg.type === 'input_transcript' && msg.text) {
             lastLiveActivityRef.current = Date.now();
             lastActivityAtRef.current = Date.now();
-            bargeInIgnoreAudioUntilRef.current = 0;
             pendingUserTranscript += msg.text;
             setLiveInputSubtitle(pendingUserTranscript);
             if (/(fecha\s+os\s+olhos|fechar\s+os\s+olhos|parar\s+monitor)/i.test(pendingUserTranscript)) {
@@ -700,6 +838,7 @@ export function useLiveVoiceSession({
 
           if (msg.type === 'output_transcript' && msg.text) {
             lastLiveActivityRef.current = Date.now();
+            serverTurnActiveRef.current = true;
             pendingModelTranscript += msg.text;
             setLiveOutputSubtitle(pendingModelTranscript);
             return;
@@ -708,17 +847,21 @@ export function useLiveVoiceSession({
           if (msg.type === 'status') {
             lastLiveActivityRef.current = Date.now();
             if (msg.status === 'thinking') {
-              bargeInIgnoreAudioUntilRef.current = 0;
-              if (!isHoldPausedRef.current) {
+              // Nunca sobrescreve 'speaking' enquanto o Jarvis ainda está falando
+              if (
+                !isHoldPausedRef.current &&
+                activeSourcesRef.current.size === 0 &&
+                !serverTurnActiveRef.current &&
+                voiceStateRef.current !== 'speaking'
+              ) {
                 voiceStateRef.current = 'thinking';
                 setVoiceState('thinking');
               }
             } else if (msg.status === 'idle') {
+              serverTurnActiveRef.current = false;
               flushTranscripts();
               if (activeSourcesRef.current.size === 0) {
-                const nextState = isHoldPausedRef.current ? 'paused' : 'listening';
-                voiceStateRef.current = nextState;
-                setVoiceState(nextState);
+                scheduleSpeakingToListening(220);
               }
             }
             return;
@@ -900,20 +1043,38 @@ export function useLiveVoiceSession({
 
           if (msg.type === 'error') {
             const errText = msg.error || 'Erro na chamada de voz ao vivo.';
-            const isConfigError = /não configurada|indisponível: defina GEMINI_API_KEY|API_KEY/i.test(errText);
-            if (isConfigError) {
+            const isConfigOrFatalError =
+              Boolean(msg.fatal) ||
+              /não configurada|indisponível: defina GEMINI_API_KEY|API_KEY|INVALID_ARGUMENT|PERMISSION_DENIED|UNAUTHENTICATED|quota|429|RESOURCE_EXHAUSTED/i.test(
+                errText
+              );
+            if (isConfigOrFatalError) {
               setUiNotice(errText);
               stopLiveVoice(true, 'config_error');
             } else {
-              scheduleBackgroundReconnect();
+              scheduleBackgroundReconnect(errText.slice(0, 120));
             }
             return;
           }
 
           if (msg.type === 'closed') {
             flushTranscripts();
-            if (!manualVoiceStopRef.current && intentionalStopReasonRef.current === null) {
-              scheduleBackgroundReconnect();
+            const closeCode = typeof msg.code === 'number' ? msg.code : undefined;
+            const closeReason = typeof msg.reason === 'string' && msg.reason.trim() ? msg.reason.trim() : '';
+            const isFatalClose =
+              closeCode === 1003 ||
+              closeCode === 1007 ||
+              closeCode === 1008 ||
+              (typeof closeCode === 'number' && closeCode >= 4000);
+            const detail =
+              closeReason || (closeCode ? `código ${closeCode}` : '');
+            if (isFatalClose) {
+              setUiNotice(
+                `Sessão de voz ao vivo encerrada pelo servidor${detail ? ` (${detail})` : ''}. Verifique as configurações de voz/chave.`
+              );
+              stopLiveVoice(false, 'config_error');
+            } else if (!manualVoiceStopRef.current && intentionalStopReasonRef.current === null) {
+              scheduleBackgroundReconnect(detail || undefined);
             } else {
               stopLiveVoice(false, intentionalStopReasonRef.current || 'idle_standby');
             }
@@ -924,11 +1085,14 @@ export function useLiveVoiceSession({
           // Deixa o evento onclose gerenciar a reconexão automática em segundo plano sem cortar para o estado parado
         };
 
-        ws.onclose = () => {
+        ws.onclose = (ev) => {
           flushTranscripts();
+          if (sessionToken !== activeSessionTokenRef.current) return;
           if (wsRef.current === ws) {
+            const detail =
+              ev?.reason?.trim() || (ev?.code && ev.code !== 1000 && ev.code !== 1005 ? `código ${ev.code}` : '');
             if (!manualVoiceStopRef.current && intentionalStopReasonRef.current === null) {
-              scheduleBackgroundReconnect();
+              scheduleBackgroundReconnect(detail || undefined);
             } else {
               stopLiveAudioResourcesOnly();
               voiceStateRef.current = 'disconnected';
@@ -937,6 +1101,7 @@ export function useLiveVoiceSession({
           }
         };
       } catch (err: unknown) {
+        if (sessionToken !== activeSessionTokenRef.current) return;
         const name = err instanceof Error ? err.name : '';
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
           setNeedsMicGesture(true);
@@ -947,28 +1112,26 @@ export function useLiveVoiceSession({
               ? err.message
               : 'Permita o uso do microfone no navegador para iniciar a conversa ao vivo.';
           if (isAutoReconnect && !manualVoiceStopRef.current && intentionalStopReasonRef.current === null) {
-            scheduleBackgroundReconnect();
+            scheduleBackgroundReconnect(msg.slice(0, 120));
           } else {
             setUiNotice(msg);
             stopLiveVoice(false, 'config_error');
           }
         }
       } finally {
-        startInFlightRef.current = false;
+        if (sessionToken === activeSessionTokenRef.current) {
+          startInFlightRef.current = false;
+        }
       }
     },
     [
       defaultMissionCycles,
-      episodes,
-      evolutionProposals,
       executeEvolutionDecisionRef,
       handleAddMemoryRef,
       handleApproveActionRef,
       handleVoiceOrTextConfirmationRef,
       lastActivityAtRef,
       latestContextRef,
-      memories,
-      messages,
       persistReminderRecord,
       policyRef,
       schedulePcmPlayback,
@@ -981,12 +1144,12 @@ export function useLiveVoiceSession({
       setProposedActions,
       setRightDrawerOpen,
       setUiNotice,
-      skills,
       stopLiveAudioResourcesOnly,
       stopLiveVoice,
       stopLocalWakeStandby,
       stopPlaybackQueue,
-      triggerLocalBargeIn,
+      clearSpeakingEndTimer,
+      scheduleSpeakingToListening,
       wsRef,
     ]
   );
@@ -1121,7 +1284,7 @@ export function useLiveVoiceSession({
       }
       return;
     }
-    if (manualVoiceStopRef.current) return;
+    if (manualVoiceStopRef.current || intentionalStopReasonRef.current === 'config_error') return;
     if (voiceState === 'disconnected') {
       if (voiceListenPolicy === 'always_connected') {
         const waitMs = nextReconnectAllowedAtRef.current - Date.now();
@@ -1131,6 +1294,7 @@ export function useLiveVoiceSession({
               reconnectTimerRef.current = null;
               if (
                 !manualVoiceStopRef.current &&
+                intentionalStopReasonRef.current !== 'config_error' &&
                 voiceListenPolicyRef.current === 'always_connected' &&
                 voiceStateRef.current === 'disconnected'
               ) {
@@ -1150,19 +1314,43 @@ export function useLiveVoiceSession({
   // Re-arma escuta continua ou recupera sessao ao voltar para a aba ou recuperar internet (nunca encerra em segundo plano)
   useEffect(() => {
     if (typeof document === 'undefined') return;
+    const flushOnHide = () => {
+      if (document.visibilityState === 'hidden') {
+        try {
+          flushTranscriptsRef.current();
+        } catch {
+          // Ignora
+        }
+      }
+    };
+    const flushOnPageHide = () => {
+      try {
+        flushTranscriptsRef.current();
+      } catch {
+        // Ignora
+      }
+    };
     const tryRearmVoice = () => {
+      flushOnHide();
       if (inputAudioCtxRef.current && inputAudioCtxRef.current.state === 'suspended') {
         void inputAudioCtxRef.current.resume().catch(() => {});
       }
       if (outputAudioCtxRef.current && outputAudioCtxRef.current.state === 'suspended') {
         void outputAudioCtxRef.current.resume().catch(() => {});
       }
-      if (manualVoiceStopRef.current || voiceListenPolicyRef.current === 'manual') return;
+      if (
+        manualVoiceStopRef.current ||
+        intentionalStopReasonRef.current === 'config_error' ||
+        voiceListenPolicyRef.current === 'manual'
+      ) {
+        return;
+      }
       if (
         voiceStateRef.current === 'connecting' &&
         intentionalStopReasonRef.current === null &&
         !wsRef.current &&
         !startInFlightRef.current &&
+        !reconnectTimerRef.current &&
         navigator.onLine
       ) {
         void startLiveVoice(undefined, true);
@@ -1181,9 +1369,11 @@ export function useLiveVoiceSession({
     };
     document.addEventListener('visibilitychange', tryRearmVoice);
     window.addEventListener('online', tryRearmVoice);
+    window.addEventListener('pagehide', flushOnPageHide);
     return () => {
       document.removeEventListener('visibilitychange', tryRearmVoice);
       window.removeEventListener('online', tryRearmVoice);
+      window.removeEventListener('pagehide', flushOnPageHide);
     };
   }, [armLocalWakeStandby, startLiveVoice, wsRef]);
 

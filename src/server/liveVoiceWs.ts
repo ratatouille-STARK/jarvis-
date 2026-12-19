@@ -60,15 +60,35 @@ function getSilenceDurationMs(vadSensitivity?: string): number {
   return 1150;
 }
 
+let cachedLiveApiKey = '';
+let cachedLiveAi: GoogleGenAI | null = null;
+
+function getSharedLiveClient(): GoogleGenAI | null {
+  const client = getLiveGeminiClient();
+  if (!client) return null;
+  const currentKey =
+    process.env.GEMINI_API_KEY ||
+    process.env.API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GEMINI_API_KEY ||
+    '';
+  if (cachedLiveAi && cachedLiveApiKey === currentKey && currentKey) {
+    return cachedLiveAi;
+  }
+  cachedLiveApiKey = currentKey;
+  cachedLiveAi = client;
+  return cachedLiveAi;
+}
+
 const HOLD_TRIGGER_REGEX =
-  /\b(espera|espera a[ií]|segura a[ií]|um segundo|calma a[ií]|pausa|aguarda|t[oô] pensando|n[aã]o terminei)\b/i;
+  /^\s*(?:jarvis[,\s]+)?(espera(?:\s+a[ií]|\s+um\s+(?:pouco|segundo|instante))?|segura\s+a[ií]|calma\s+a[ií]|pausa(?:\s+a[ií])?|aguarda(?:\s+a[ií])?|t[oô]\s+pensando|n[aã]o\s+terminei)\s*[.!?,]*\s*$/i;
 const RESUME_TRIGGER_REGEX =
-  /\b(pode continuar|continua|retoma|prossegue|manda ver|pode falar|manda)\b/i;
+  /\b(pode continuar|continua|retoma|prossegue|manda ver|pode falar|pode seguir)\b/i;
 const CONFIRM_VOICE_REGEX =
-  /\b(sim|pode fazer|pode abrir|pode executar|pode seguir|pode prosseguir|autorizado|autorizo|t[aá] autorizado|confirmo|executa|manda ver|manda bala|pode ir|pode falar|pode dizer)\b/i;
+  /^\s*(?:jarvis[,\s]+)?(sim|pode fazer|pode abrir|pode executar|pode seguir|pode prosseguir|autorizado|autorizo|t[aá] autorizado|confirmo|executa|manda ver|manda bala|pode ir|pode falar|pode dizer)\s*[.!?,]*\s*$/i;
 
 export function registerLiveVoiceWs(server: http.Server): void {
-  // Servidor WebSocket para conversa de voz em tempo real (Gemini Live API com VAD otimizado + Pista 2)
+  // Servidor WebSocket para conversa de voz em tempo real (Gemini Live API com VAD equilibrado + Pista 2)
   const wss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (req, socket, head) => {
@@ -93,7 +113,10 @@ export function registerLiveVoiceWs(server: http.Server): void {
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
     let isClosing = false;
     let isHoldPaused = false;
+    let readySent = false;
+    let setupCompleteReceived = false;
     let lastOutputBuffer = '';
+    let clientAlive = true;
     let activeMcpCache: ActiveMcpSummary[] = [];
     let latestTelemetryCache: Record<string, unknown> | null = null;
     let latestCognitiveMode: CognitiveMode = 'balanced';
@@ -120,9 +143,55 @@ export function registerLiveVoiceWs(server: http.Server): void {
 
     const sendSafe = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify(payload));
+        try {
+          clientWs.send(JSON.stringify(payload));
+        } catch {
+          // Cliente desconectou durante o envio
+        }
       }
     };
+
+    const emitReadyOnce = () => {
+      if (!readySent && !isClosing && liveSession && setupCompleteReceived) {
+        readySent = true;
+        sendSafe({ type: 'ready' });
+      }
+    };
+
+    const sendRealtimeTextSafe = (text: string) => {
+      if (isClosing || !liveSession || !text.trim()) return;
+      try {
+        liveSession.sendRealtimeInput({ text: text.trim() });
+      } catch (err) {
+        console.warn('Falha ao enviar texto ao Gemini Live:', err instanceof Error ? err.message : String(err));
+      }
+    };
+
+    clientWs.on('pong', () => {
+      clientAlive = true;
+    });
+
+    const heartbeatTimer = setInterval(() => {
+      if (clientWs.readyState !== WebSocket.OPEN) {
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      if (!clientAlive) {
+        try {
+          clientWs.terminate();
+        } catch {
+          // Ignora
+        }
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      clientAlive = false;
+      try {
+        clientWs.ping();
+      } catch {
+        // Ignora
+      }
+    }, 20_000);
 
     clientWs.on('message', async (rawData) => {
       try {
@@ -165,19 +234,28 @@ export function registerLiveVoiceWs(server: http.Server): void {
         };
 
         if (msg.type === 'init') {
-          const liveAi = getLiveGeminiClient();
+          const liveAi = getSharedLiveClient();
           if (!liveAi) {
             sendSafe({
               type: 'error',
+              fatal: true,
               error:
                 'Voz ao vivo Gemini indisponível: defina GEMINI_API_KEY ou API_KEY no ambiente para ativar a chamada de áudio. O chat em texto continua operando normalmente.',
             });
             return;
           }
           if (liveSession) {
-            liveSession.close();
+            try {
+              liveSession.close();
+            } catch {
+              // Ignora sessao anterior ja fechada
+            }
             liveSession = null;
           }
+          readySent = false;
+          setupCompleteReceived = false;
+          isHoldPaused = false;
+          lastOutputBuffer = '';
 
           activeMcpCache = Array.isArray(msg.activeMcpTools) ? msg.activeMcpTools : [];
           latestTelemetryCache = msg.systemTelemetry ?? null;
@@ -213,7 +291,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
             isLiveVoice: true,
           });
 
-          liveSession = await liveAi.live.connect({
+          const connectedSession = await liveAi.live.connect({
             model: 'gemini-4-live',
             config: {
               responseModalities: [Modality.AUDIO],
@@ -222,9 +300,9 @@ export function registerLiveVoiceWs(server: http.Server): void {
               realtimeInputConfig: {
                 automaticActivityDetection: {
                   disabled: false,
-                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-                  prefixPaddingMs: 260,
+                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                  prefixPaddingMs: 320,
                   silenceDurationMs: silenceMs,
                 },
                 activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
@@ -239,9 +317,16 @@ export function registerLiveVoiceWs(server: http.Server): void {
             },
             callbacks: {
               onopen: () => {
-                sendSafe({ type: 'ready' });
+                // Aguarda setupComplete E atribuicao de liveSession antes de emitir 'ready'
               },
               onmessage: (message: LiveServerMessage) => {
+                if (isClosing) return;
+
+                if (message.setupComplete) {
+                  setupCompleteReceived = true;
+                  emitReadyOnce();
+                }
+
                 const content = message.serverContent;
 
                 if (content?.interrupted) {
@@ -265,13 +350,11 @@ export function registerLiveVoiceWs(server: http.Server): void {
                   } else if (isHoldPaused && RESUME_TRIGGER_REGEX.test(heard)) {
                     isHoldPaused = false;
                     sendSafe({ type: 'hold_state', paused: false });
-                    if (liveSession) {
-                      liveSession.sendRealtimeInput({
-                        text: lastOutputBuffer
-                          ? `[SISTEMA] O usuário pediu para continuar. Retome naturalmente a partir do raciocínio anterior: "${lastOutputBuffer.slice(-300)}"`
-                          : '[SISTEMA] O usuário liberou a fala. Pode continuar.',
-                      });
-                    }
+                    sendRealtimeTextSafe(
+                      lastOutputBuffer
+                        ? `[SISTEMA] O usuário pediu para continuar. Retome naturalmente a partir do raciocínio anterior: "${lastOutputBuffer.slice(-300)}"`
+                        : '[SISTEMA] O usuário liberou a fala. Pode continuar.'
+                    );
                   }
                 }
 
@@ -294,13 +377,17 @@ export function registerLiveVoiceWs(server: http.Server): void {
 
                 if (content?.interactionStatus === InteractionStatus.IN_PROGRESS) {
                   sendSafe({ type: 'status', status: 'thinking' });
-                } else if (content?.interactionStatus === InteractionStatus.IDLE) {
+                } else if (
+                  content?.interactionStatus === InteractionStatus.IDLE ||
+                  content?.turnComplete === true
+                ) {
                   sendSafe({ type: 'status', status: 'idle' });
                 }
 
                 const calls = message.toolCall?.functionCalls ?? [];
                 if (calls.length > 0 && liveSession) {
                   void (async () => {
+                    try {
                     const responses: Array<{ id?: string; name?: string; response: Record<string, unknown> }> =
                       [];
                     for (const fc of calls) {
@@ -406,18 +493,14 @@ export function registerLiveVoiceWs(server: http.Server): void {
                         const unsub = subscribeBackgroundJob(job.id, (updated) => {
                           if (updated.status === 'completed') {
                             sendSafe({ type: 'job_completed', job: updated });
-                            if (!isClosing && liveSession) {
-                              liveSession.sendRealtimeInput({
-                                text: `[SISTEMA] A tarefa "${updated.title}" terminou em segundo plano e já está na tela com blocos copiáveis. Avise o usuário naturalmente em 1 frase curta.`,
-                              });
-                            }
+                            sendRealtimeTextSafe(
+                              `[SISTEMA] A tarefa "${updated.title}" terminou em segundo plano e já está na tela com blocos copiáveis. Avise o usuário naturalmente em 1 frase curta.`
+                            );
                           } else if (updated.status === 'failed') {
                             sendSafe({ type: 'job_failed', job: updated });
-                            if (!isClosing && liveSession) {
-                              liveSession.sendRealtimeInput({
-                                text: `[SISTEMA] A tarefa "${updated.title}" falhou: ${updated.error || 'erro interno'}. Avise o usuário de forma natural.`,
-                              });
-                            }
+                            sendRealtimeTextSafe(
+                              `[SISTEMA] A tarefa "${updated.title}" falhou: ${updated.error || 'erro interno'}. Avise o usuário de forma natural.`
+                            );
                           } else {
                             sendSafe({ type: 'job_progress', job: updated });
                           }
@@ -733,24 +816,71 @@ export function registerLiveVoiceWs(server: http.Server): void {
                         }
                       }
                     }
-                    liveSession?.sendToolResponse({ functionResponses: responses });
+                    if (!isClosing && liveSession && responses.length > 0) {
+                      liveSession.sendToolResponse({ functionResponses: responses });
+                    }
+                    } catch (toolErr) {
+                      console.warn(
+                        'Erro ao executar tool na sessão Live API:',
+                        toolErr instanceof Error ? toolErr.message : String(toolErr)
+                      );
+                    }
                   })();
                 }
               },
               onerror: (err) => {
                 if (!isClosing) {
-                  const errMsg = err instanceof Error ? err.message : 'Erro na sessão de voz ao vivo.';
+                  const errMsg =
+                    err instanceof Error
+                      ? err.message
+                      : err && typeof err === 'object' && 'message' in err
+                        ? String((err as { message?: unknown }).message)
+                        : 'Erro na sessão de voz ao vivo.';
                   console.warn('Erro na sessão Live API:', errMsg);
                   sendSafe({ type: 'error', error: errMsg });
                 }
               },
-              onclose: () => {
+              onclose: (event) => {
+                const closeCode =
+                  event && typeof event === 'object' && 'code' in event
+                    ? Number((event as { code?: unknown }).code)
+                    : undefined;
+                const closeReason =
+                  event && typeof event === 'object' && 'reason' in event
+                    ? String((event as { reason?: unknown }).reason || '')
+                    : '';
                 if (!isClosing) {
-                  sendSafe({ type: 'closed' });
+                  console.warn('Sessão Live API encerrada:', closeCode ?? 'unknown', closeReason);
+                  liveSession = null;
+                  sendSafe({
+                    type: 'closed',
+                    ...(typeof closeCode === 'number' && Number.isFinite(closeCode) ? { code: closeCode } : {}),
+                    ...(closeReason ? { reason: closeReason } : {}),
+                  });
                 }
               },
             },
           });
+          if (isClosing) {
+            try {
+              connectedSession.close();
+            } catch {
+              // Ignora
+            }
+            return;
+          }
+          liveSession = connectedSession;
+          // Se setupComplete chegou antes da atribuicao, emite ready agora; caso contrario aguarda setupComplete (com fallback curto de 1200ms)
+          if (setupCompleteReceived) {
+            emitReadyOnce();
+          } else {
+            setTimeout(() => {
+              if (!readySent && !isClosing && liveSession === connectedSession) {
+                setupCompleteReceived = true;
+                emitReadyOnce();
+              }
+            }, 1200);
+          }
           return;
         }
 
@@ -794,26 +924,35 @@ export function registerLiveVoiceWs(server: http.Server): void {
         if (msg.type === 'hold_resume') {
           isHoldPaused = false;
           sendSafe({ type: 'hold_state', paused: false });
-          liveSession.sendRealtimeInput({
-            text: lastOutputBuffer
+          sendRealtimeTextSafe(
+            lastOutputBuffer
               ? `[SISTEMA] Retome de forma natural sua fala anterior a partir de: "${lastOutputBuffer.slice(-300)}"`
-              : '[SISTEMA] Pode continuar normalmente.',
-          });
+              : '[SISTEMA] Pode continuar normalmente.'
+          );
           return;
         }
 
         if (msg.type === 'proactive_alert' && typeof msg.text === 'string' && msg.text.trim()) {
-          liveSession.sendRealtimeInput({ text: msg.text.trim() });
+          sendRealtimeTextSafe(msg.text.trim());
           return;
         }
 
-        if (msg.type === 'audio' && typeof msg.audio === 'string') {
-          liveSession.sendRealtimeInput({
-            audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
-          });
+        if (msg.type === 'audio' && typeof msg.audio === 'string' && msg.audio.length > 0) {
+          if (!isClosing && liveSession) {
+            try {
+              liveSession.sendRealtimeInput({
+                audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
+              });
+            } catch (audioErr) {
+              console.warn(
+                'Falha ao enviar chunk de áudio ao Gemini Live:',
+                audioErr instanceof Error ? audioErr.message : String(audioErr)
+              );
+            }
+          }
         } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
           isHoldPaused = false;
-          liveSession.sendRealtimeInput({ text: msg.text.trim() });
+          sendRealtimeTextSafe(msg.text.trim());
         } else if (msg.type === 'action_result' && msg.actionTitle) {
           const summary =
             msg.decision === 'denied'
@@ -821,7 +960,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
               : msg.decision === 'failed'
                 ? `[SISTEMA] A ação "${msg.actionTitle}" falhou: ${String(msg.output || '')}`
                 : `[SISTEMA] A ação "${msg.actionTitle}" foi concluída. Resultado: ${String(msg.output || '').slice(0, 1200)}`;
-          liveSession.sendRealtimeInput({ text: summary });
+          sendRealtimeTextSafe(summary);
         } else if (msg.type === 'context_update') {
           if (Array.isArray(msg.activeMcpTools)) {
             activeMcpCache = msg.activeMcpTools;
@@ -838,24 +977,33 @@ export function registerLiveVoiceWs(server: http.Server): void {
           if (typeof msg.activeTab === 'string' && msg.activeTab.trim()) {
             latestActiveTab = msg.activeTab.trim();
           }
-          liveSession.sendContextUpdate({
-            systemInstruction: buildSystemInstruction({
-              agentConnected: Boolean(msg.agentConnected),
-              browserFolderName: msg.browserFolderName ?? null,
-              systemTelemetry: latestTelemetryCache,
-              personalityMode: msg.personalityMode,
-              cognitiveMode: msg.cognitiveMode || 'balanced',
-              memoriesSummary: msg.memoriesSummary,
-              recallContext: msg.recallContext,
-              skillsSummary: msg.skillsSummary,
-              activeMcpTools: activeMcpCache,
-              pendingEvolutionsSummary: msg.pendingEvolutionsSummary,
-              pendingActionsSummary: msg.pendingActionsSummary,
-              activeTab: latestActiveTab,
-              recentDialogue: recentDialogueCache,
-              isLiveVoice: true,
-            }),
-          });
+          if (!isClosing && liveSession && typeof liveSession.sendContextUpdate === 'function') {
+            try {
+              liveSession.sendContextUpdate({
+                systemInstruction: buildSystemInstruction({
+                  agentConnected: Boolean(msg.agentConnected),
+                  browserFolderName: msg.browserFolderName ?? null,
+                  systemTelemetry: latestTelemetryCache,
+                  personalityMode: msg.personalityMode,
+                  cognitiveMode: msg.cognitiveMode || 'balanced',
+                  memoriesSummary: msg.memoriesSummary,
+                  recallContext: msg.recallContext,
+                  skillsSummary: msg.skillsSummary,
+                  activeMcpTools: activeMcpCache,
+                  pendingEvolutionsSummary: msg.pendingEvolutionsSummary,
+                  pendingActionsSummary: msg.pendingActionsSummary,
+                  activeTab: latestActiveTab,
+                  recentDialogue: recentDialogueCache,
+                  isLiveVoice: true,
+                }),
+              });
+            } catch (ctxErr) {
+              console.warn(
+                'Falha ao atualizar contexto Live API:',
+                ctxErr instanceof Error ? ctxErr.message : String(ctxErr)
+              );
+            }
+          }
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'Erro ao processar mensagem de voz.';
@@ -865,6 +1013,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
 
     clientWs.on('close', () => {
       isClosing = true;
+      clearInterval(heartbeatTimer);
       for (const [, resolve] of pendingEvolutionRequests) {
         resolve({ ok: false, error: 'Conexão encerrada.' });
       }

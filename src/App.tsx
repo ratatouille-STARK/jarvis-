@@ -70,6 +70,7 @@ import {
   loadSkills,
   loadWorkspaces,
   retrieveRelevantRecall,
+  saveCerebroMemory,
   saveModelRanking,
   updateReminderStatus,
   upsertBackgroundJobFirestore,
@@ -323,7 +324,13 @@ export default function App() {
     `ep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
   );
   const sessionEpisodeIsNewRef = useRef(true);
+  const episodeSaveInFlightRef = useRef(false);
   const lastArchivedCountRef = useRef(0);
+  const lastSentLiveContextKeyRef = useRef('');
+  const contextUpdateTimerRef = useRef<number | null>(null);
+  const flushPersistenceRef = useRef<(overrideMemories?: CerebroMemory[]) => void>(() => {});
+  const localVaultMemoriesRef = useRef<CerebroMemory[]>([]);
+  const syncedLocalMemKeysRef = useRef<Set<string>>(new Set());
 
   // Shared cross-hook bridge refs
   const wsRef = useRef<WebSocket | null>(null);
@@ -365,7 +372,20 @@ export default function App() {
     } | void>
   >(async () => {});
   const handleImportBackupRef = useRef<
-    (rawJson: unknown) => Promise<{ ok: boolean; message: string }>
+    (
+      rawJson: unknown,
+      options?: { mergeOnly?: boolean }
+    ) => Promise<{
+      ok: boolean;
+      message: string;
+      restoredCounts?: {
+        memories: number;
+        episodes: number;
+        skills: number;
+        workspaces: number;
+        mcpServers: number;
+      };
+    }>
   >(async () => ({ ok: false, message: 'Não inicializado.' }));
 
   memoriesCountRef.current = memories.length;
@@ -395,10 +415,10 @@ export default function App() {
     );
     if (scoped.length === 0) return '';
     return scoped
-      .slice(0, 15)
+      .slice(0, 40)
       .map(
         (m) =>
-          `- [${m.category}${m.workspaceId && m.workspaceId !== 'global' ? ` · ${m.workspaceId}` : ''}] ${m.title}: ${m.content}${m.sourceUrl ? ` (Fonte: ${m.sourceUrl})` : ''}`
+          `- [${m.category}${m.workspaceId && m.workspaceId !== 'global' ? ` · ${m.workspaceId}` : ''}] ${m.title}: ${m.content.slice(0, 220)}${m.sourceUrl ? ` (Fonte: ${m.sourceUrl})` : ''}`
       )
       .join('\n');
   }, [memories, activeWorkspaceId]);
@@ -735,6 +755,9 @@ export default function App() {
     dailyBriefingEnabled,
     setDailyBriefingEnabled,
     huntThrottleLevel,
+    onMemorySaved: (latestMemories) => {
+      flushPersistenceRef.current(latestMemories);
+    },
   });
 
   const {
@@ -877,19 +900,75 @@ export default function App() {
       userUid: user?.uid ?? null,
     };
 
-    if (
-      wsRef.current &&
-      wsRef.current.readyState === WebSocket.OPEN &&
-      voiceState !== 'disconnected' &&
-      voiceState !== 'standby_wake'
-    ) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'context_update',
-          ...latestContextRef.current,
-        })
-      );
+    const semanticContextKey = JSON.stringify({
+      personalityMode,
+      cognitiveMode,
+      openRoutingPriority,
+      preferredOpenFamily,
+      crossReviewEnabled,
+      modelRankings,
+      vadSensitivity,
+      voiceName,
+      defaultMissionCycles,
+      agentConnected: agentStatus.connected,
+      hostname: agentStatus.hostname,
+      platform: agentStatus.platform,
+      hardwareTier: agentStatus.hardwareTier,
+      browserFolderName: browserFolderHandle?.name ?? null,
+      memoriesSummary,
+      skillsSummary: skillsSummaryFallback,
+      pendingEvolutionsSummary,
+      pendingEvolutionsList,
+      pendingActionsSummary,
+      activeMcpTools,
+      activeTab,
+      userUid: user?.uid ?? null,
+    });
+
+    if (semanticContextKey === lastSentLiveContextKeyRef.current) {
+      return;
     }
+
+    if (contextUpdateTimerRef.current !== null) {
+      window.clearTimeout(contextUpdateTimerRef.current);
+      contextUpdateTimerRef.current = null;
+    }
+
+    const scheduleContextUpdate = (delayMs: number) => {
+      contextUpdateTimerRef.current = window.setTimeout(() => {
+        contextUpdateTimerRef.current = null;
+        const curState = voiceStateBridgeRef.current;
+        if (
+          !wsRef.current ||
+          wsRef.current.readyState !== WebSocket.OPEN ||
+          curState === 'disconnected' ||
+          curState === 'standby_wake'
+        ) {
+          return;
+        }
+        // Nunca invalida o cache de prefixo no meio da fala/pensamento do Jarvis
+        if (curState === 'speaking' || curState === 'thinking' || curState === 'connecting') {
+          scheduleContextUpdate(1500);
+          return;
+        }
+        lastSentLiveContextKeyRef.current = semanticContextKey;
+        const { recentDialogue: _omitDialogue, ...ctxWithoutDialogue } = latestContextRef.current;
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'context_update',
+            ...ctxWithoutDialogue,
+          })
+        );
+      }, delayMs);
+    };
+    scheduleContextUpdate(1000);
+
+    return () => {
+      if (contextUpdateTimerRef.current !== null) {
+        window.clearTimeout(contextUpdateTimerRef.current);
+        contextUpdateTimerRef.current = null;
+      }
+    };
   }, [
     personalityMode,
     cognitiveMode,
@@ -900,7 +979,10 @@ export default function App() {
     vadSensitivity,
     voiceName,
     defaultMissionCycles,
-    agentStatus,
+    agentStatus.connected,
+    agentStatus.hostname,
+    agentStatus.platform,
+    agentStatus.hardwareTier,
     browserFolderHandle,
     memoriesSummary,
     skillsSummaryFallback,
@@ -909,10 +991,19 @@ export default function App() {
     pendingActionsSummary,
     activeMcpTools,
     activeTab,
-    messages,
     user,
-    voiceState,
   ]);
+
+  useEffect(() => {
+    const recentDialogue = messages
+      .filter((m) => m.id !== 'msg_welcome' && m.text.trim().length > 0)
+      .slice(-15)
+      .map((m) => ({ role: m.role, text: m.text }));
+    latestContextRef.current = {
+      ...latestContextRef.current,
+      recentDialogue,
+    };
+  }, [messages]);
 
   useEffect(() => {
     policyRef.current = policy;
@@ -989,11 +1080,12 @@ export default function App() {
     async (msgList: ChatMessage[]) => {
       const currentUid = latestContextRef.current.userUid;
       if (!currentUid) return;
-      const substantive = msgList.filter((m) => m.id !== 'msg_welcome');
-      if (substantive.length < 2) return;
+      const substantive = msgList.filter((m) => m.id !== 'msg_welcome' && m.text.trim().length > 0);
+      if (substantive.length < 1) return;
       if (substantive.length === lastArchivedCountRef.current) return;
+      if (episodeSaveInFlightRef.current) return;
 
-      lastArchivedCountRef.current = substantive.length;
+      episodeSaveInFlightRef.current = true;
       const firstUser = substantive.find((m) => m.role === 'user');
       const sessionLabel = firstUser
         ? firstUser.text.slice(0, 72)
@@ -1016,6 +1108,7 @@ export default function App() {
           isNew: sessionEpisodeIsNewRef.current,
         });
         sessionEpisodeIsNewRef.current = false;
+        lastArchivedCountRef.current = substantive.length;
         setEpisodes((prev) => {
           const exists = prev.some((e) => e.id === savedEp.id);
           return exists
@@ -1023,17 +1116,21 @@ export default function App() {
             : [savedEp, ...prev];
         });
       } catch {
-        // Nao interrompe a conversa se arquivamento falhar
+        // Mantem lastArchivedCountRef intacto para tentar novamente no proximo turno/flush
+      } finally {
+        episodeSaveInFlightRef.current = false;
       }
     },
     [activeWorkspaceId]
   );
 
   useEffect(() => {
-    const substantiveCount = messages.filter((m) => m.id !== 'msg_welcome').length;
-    if (user?.uid && substantiveCount >= 2 && substantiveCount % 2 === 0) {
-      persistCurrentEpisode(messages);
-    }
+    const substantiveCount = messages.filter((m) => m.id !== 'msg_welcome' && m.text.trim().length > 0).length;
+    if (!user?.uid || substantiveCount < 1) return;
+    const t = window.setTimeout(() => {
+      void persistCurrentEpisode(messages);
+    }, 1200);
+    return () => window.clearTimeout(t);
   }, [messages, user, persistCurrentEpisode]);
 
   // Hidratacao inicial do cofre local (IndexedDB + fallback)
@@ -1044,37 +1141,56 @@ export default function App() {
         const bundle = await vaultLoadBundle();
         if (!active) return;
 
+        const dedupMergeMemories = (base: CerebroMemory[], incoming: CerebroMemory[]) => {
+          const byKey = new Map<string, CerebroMemory>();
+          const keyOf = (m: CerebroMemory) =>
+            `${(m.workspaceId || 'global').trim().toLowerCase()}::${m.title.trim().toLowerCase()}::${m.content.trim().toLowerCase().slice(0, 120)}`;
+          for (const m of base) {
+            if (m && m.title && m.content) byKey.set(keyOf(m), m);
+          }
+          for (const m of incoming) {
+            if (!m || !m.title || !m.content) continue;
+            const k = keyOf(m);
+            if (!byKey.has(k)) byKey.set(k, m);
+          }
+          return Array.from(byKey.values());
+        };
+
+        // Restaura SEMPRE as memórias e dados locais do cofre (mesmo se já houver login)
+        if (Array.isArray(bundle.memories) && bundle.memories.length > 0) {
+          localVaultMemoriesRef.current = bundle.memories;
+          setMemories((prev) => dedupMergeMemories(prev, bundle.memories!));
+        }
+        if (Array.isArray(bundle.episodes) && bundle.episodes.length > 0) {
+          setEpisodes((prev) => mergeById(prev, bundle.episodes!));
+        }
+        if (Array.isArray(bundle.skills) && bundle.skills.length > 0) {
+          setSkills((prev) => mergeById(prev, bundle.skills!));
+        }
+        if (Array.isArray(bundle.mcpServers) && bundle.mcpServers.length > 0) {
+          setMcpServers((prev) => mergeById(prev, bundle.mcpServers!));
+        }
+        if (Array.isArray(bundle.auditLog) && bundle.auditLog.length > 0) {
+          setAuditLog((prev) => mergeById(prev, bundle.auditLog!));
+        }
+        if (Array.isArray(bundle.evolutionProposals) && bundle.evolutionProposals.length > 0) {
+          setEvolutionProposals((prev) => mergeById(prev, bundle.evolutionProposals!));
+        }
+        if (Array.isArray(bundle.reminders) && bundle.reminders.length > 0) {
+          setReminders((prev) => mergeById(prev, bundle.reminders!));
+        }
+        if (Array.isArray(bundle.chatThreads) && bundle.chatThreads.length > 0) {
+          setChatThreads((prev) => mergeById(prev, bundle.chatThreads!).slice(0, 40));
+        }
+
+        // Configurações e política só aplicam do cofre local quando não há conta logada
         if (!userUidRef.current) {
-          if (Array.isArray(bundle.memories) && bundle.memories.length > 0) {
-            setMemories((prev) => mergeById(prev, bundle.memories!));
-          }
-          if (Array.isArray(bundle.episodes) && bundle.episodes.length > 0) {
-            setEpisodes((prev) => mergeById(prev, bundle.episodes!));
-          }
-          if (Array.isArray(bundle.skills) && bundle.skills.length > 0) {
-            setSkills((prev) => mergeById(prev, bundle.skills!));
-          }
-          if (Array.isArray(bundle.mcpServers) && bundle.mcpServers.length > 0) {
-            setMcpServers((prev) => mergeById(prev, bundle.mcpServers!));
-          }
-          if (Array.isArray(bundle.auditLog) && bundle.auditLog.length > 0) {
-            setAuditLog((prev) => mergeById(prev, bundle.auditLog!));
-          }
-          if (Array.isArray(bundle.evolutionProposals) && bundle.evolutionProposals.length > 0) {
-            setEvolutionProposals((prev) => mergeById(prev, bundle.evolutionProposals!));
-          }
-          if (Array.isArray(bundle.reminders) && bundle.reminders.length > 0) {
-            setReminders((prev) => mergeById(prev, bundle.reminders!));
-          }
           if (bundle.permissionPolicy) {
             setPolicy((prev) => ({
               ...DEFAULT_PERMISSION_POLICY,
               ...prev,
               ...bundle.permissionPolicy,
             }));
-          }
-          if (Array.isArray(bundle.chatThreads) && bundle.chatThreads.length > 0) {
-            setChatThreads((prev) => mergeById(prev, bundle.chatThreads!).slice(0, 40));
           }
           if (bundle.settings) {
             const s = bundle.settings;
@@ -1126,7 +1242,7 @@ export default function App() {
     }
   }, [agentStatus.connected]);
 
-  // Ao conectar no Agente Local (8765) ou trocar de conta, consulta GET /dados/backup-auto e restaura automaticamente se o Cerebro estiver vazio
+  // Ao conectar no Agente Local (8765) ou trocar de conta, mescla automaticamente TODAS as memórias/dados do backup do PC (sem sobrescrever configs se já existirem)
   useEffect(() => {
     if (!restoreSessionKey) return;
     if (autoBackupCheckedKeyRef.current === restoreSessionKey) return;
@@ -1139,33 +1255,49 @@ export default function App() {
         if (!active) return;
 
         const isCerebroEmpty = memoriesCountRef.current === 0 && skillsCountRef.current === 0;
-        if (isCerebroEmpty) {
-          if (autoRes.ok && autoRes.exists && autoRes.snapshot) {
-            const snap = autoRes.snapshot;
-            const hasRestoreData =
-              (Array.isArray(snap.memories) && snap.memories.length > 0) ||
-              (Array.isArray(snap.skills) && snap.skills.length > 0) ||
-              (Array.isArray(snap.episodes) && snap.episodes.length > 0) ||
-              (Array.isArray(snap.workspaces) && snap.workspaces.length > 0) ||
-              (Array.isArray(snap.mcpServers) && snap.mcpServers.length > 0) ||
-              (Array.isArray(snap.chatThreads) && snap.chatThreads.length > 0) ||
-              Boolean(snap.settings && Object.keys(snap.settings).length > 0);
-            if (hasRestoreData) {
-              const imported = await handleImportBackupRef.current(snap);
-              if (active && imported.ok) {
-                setUiNotice('Cérebro restaurado automaticamente do backup local');
-              }
-            }
-          } else {
-            const legacyDados = await loadDadosFromLocalAgent(agentUrl, agentToken);
-            if (active && legacyDados.ok && legacyDados.data) {
-              const d = legacyDados.data;
-              const hasLegacy =
-                (Array.isArray(d.memories) && d.memories.length > 0) ||
-                (Array.isArray(d.skills) && d.skills.length > 0) ||
-                (Array.isArray(d.episodes) && d.episodes.length > 0);
-              if (hasLegacy) {
-                const imported = await handleImportBackupRef.current({
+        const mergeOpts = { mergeOnly: !isCerebroEmpty };
+        const notifyIfRestored = (imported: {
+          ok: boolean;
+          restoredCounts?: { memories: number; episodes: number; skills: number; workspaces: number; mcpServers: number };
+        }) => {
+          if (!active || !imported.ok) return;
+          const c = imported.restoredCounts;
+          if (!c) return;
+          const total = c.memories + c.episodes + c.skills + c.workspaces + c.mcpServers;
+          if (total > 0) {
+            setUiNotice(
+              isCerebroEmpty
+                ? 'Cérebro restaurado automaticamente do backup local'
+                : `${c.memories} memória(s) e ${total - c.memories} item(ns) sincronizados do backup local.`
+            );
+          }
+        };
+
+        if (autoRes.ok && autoRes.exists && autoRes.snapshot) {
+          const snap = autoRes.snapshot;
+          const hasRestoreData =
+            (Array.isArray(snap.memories) && snap.memories.length > 0) ||
+            (Array.isArray(snap.skills) && snap.skills.length > 0) ||
+            (Array.isArray(snap.episodes) && snap.episodes.length > 0) ||
+            (Array.isArray(snap.workspaces) && snap.workspaces.length > 0) ||
+            (Array.isArray(snap.mcpServers) && snap.mcpServers.length > 0) ||
+            (Array.isArray(snap.chatThreads) && snap.chatThreads.length > 0) ||
+            Boolean(snap.settings && Object.keys(snap.settings).length > 0);
+          if (hasRestoreData) {
+            const imported = await handleImportBackupRef.current(snap, mergeOpts);
+            notifyIfRestored(imported);
+          }
+        } else {
+          const legacyDados = await loadDadosFromLocalAgent(agentUrl, agentToken);
+          if (active && legacyDados.ok && legacyDados.data) {
+            const d = legacyDados.data;
+            const hasLegacy =
+              (Array.isArray(d.memories) && d.memories.length > 0) ||
+              (Array.isArray(d.skills) && d.skills.length > 0) ||
+              (Array.isArray(d.episodes) && d.episodes.length > 0);
+            if (hasLegacy) {
+              const imported = await handleImportBackupRef.current(
+                {
                   memories: d.memories,
                   skills: d.skills,
                   episodes: d.episodes,
@@ -1177,11 +1309,10 @@ export default function App() {
                     d.permissions && typeof d.permissions === 'object'
                       ? (d.permissions as Record<string, unknown>)
                       : undefined,
-                });
-                if (active && imported.ok) {
-                  setUiNotice('Cérebro restaurado automaticamente do backup local');
-                }
-              }
+                },
+                mergeOpts
+              );
+              notifyIfRestored(imported);
             }
           }
         }
@@ -1217,6 +1348,67 @@ export default function App() {
       dailyBriefingEnabled,
     };
 
+    const canSyncToAgent =
+      agentStatus.connected &&
+      agentToken.trim() &&
+      Boolean(restoreSessionKey) &&
+      autoBackupCheckSettledKey === restoreSessionKey;
+
+    const hasMeaningfulSnapshotData =
+      memories.length > 0 ||
+      skills.length > 0 ||
+      episodes.length > 0 ||
+      workspaces.length > 0 ||
+      mcpServers.length > 0 ||
+      evolutionProposals.length > 0 ||
+      chatThreads.some((t) => Array.isArray(t.messages) && t.messages.length > 1);
+
+    flushPersistenceRef.current = (overrideMemories?: CerebroMemory[]) => {
+      const memsToSave = overrideMemories ?? memories;
+      const shouldWriteAutoSnapshot =
+        hasMeaningfulSnapshotData || memsToSave.length > 0;
+      void vaultSaveBundle({
+        memories: memsToSave,
+        episodes,
+        skills,
+        mcpServers,
+        auditLog,
+        chatThreads,
+        permissionPolicy: policy,
+        evolutionProposals,
+        reminders,
+        settings: settingsSnapshot,
+      });
+      void persistCurrentEpisode(messages);
+      if (canSyncToAgent) {
+        void syncDadosToLocalAgent(agentUrl, agentToken, {
+          memories: memsToSave,
+          skills,
+          episodes,
+          permissions: policy,
+          history: chatThreads,
+          settings: settingsSnapshot,
+          mcpServers,
+          evolutionProposals,
+        });
+        if (shouldWriteAutoSnapshot) {
+          void saveAutoBackupToLocalAgent(agentUrl, agentToken, {
+            schemaVersion: '6.0.0',
+            exportedAt: new Date().toISOString(),
+            settings: settingsSnapshot,
+            permissionPolicy: policy as unknown as Record<string, unknown>,
+            memories: memsToSave,
+            episodes,
+            skills,
+            workspaces,
+            mcpServers,
+            evolutionProposals,
+            chatThreads,
+          });
+        }
+      }
+    };
+
     const vaultTimer = window.setTimeout(() => {
       void vaultSaveBundle({
         memories,
@@ -1234,11 +1426,6 @@ export default function App() {
 
     let agentSyncTimer: number | undefined;
     let autoBackupTimer: number | undefined;
-    const canSyncToAgent =
-      agentStatus.connected &&
-      agentToken.trim() &&
-      Boolean(restoreSessionKey) &&
-      autoBackupCheckSettledKey === restoreSessionKey;
 
     if (canSyncToAgent) {
       agentSyncTimer = window.setTimeout(() => {
@@ -1253,15 +1440,6 @@ export default function App() {
           evolutionProposals,
         });
       }, 1200);
-
-      const hasMeaningfulSnapshotData =
-        memories.length > 0 ||
-        skills.length > 0 ||
-        episodes.length > 0 ||
-        workspaces.length > 0 ||
-        mcpServers.length > 0 ||
-        evolutionProposals.length > 0 ||
-        chatThreads.some((t) => Array.isArray(t.messages) && t.messages.length > 1);
 
       if (hasMeaningfulSnapshotData) {
         autoBackupTimer = window.setTimeout(() => {
@@ -1295,6 +1473,7 @@ export default function App() {
     mcpServers,
     auditLog,
     chatThreads,
+    messages,
     policy,
     evolutionProposals,
     reminders,
@@ -1317,7 +1496,27 @@ export default function App() {
     agentToken,
     restoreSessionKey,
     autoBackupCheckSettledKey,
+    persistCurrentEpisode,
   ]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPersistenceRef.current();
+      }
+    };
+    const handleUnload = () => {
+      flushPersistenceRef.current();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handleUnload);
+    window.addEventListener('beforeunload', handleUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handleUnload);
+      window.removeEventListener('beforeunload', handleUnload);
+    };
+  }, []);
 
   useEffect(() => {
     void fetchCloudWorkerStatus();
@@ -1423,7 +1622,54 @@ export default function App() {
             loadEvolutionSectors(fbUser.uid),
             loadBackgroundJobsFirestore(fbUser.uid),
           ]);
-          setMemories((prev) => mergeById(prev, mems));
+          const memKey = (m: CerebroMemory) =>
+            `${(m.workspaceId || 'global').trim().toLowerCase()}::${m.title.trim().toLowerCase()}::${m.content.trim().toLowerCase().slice(0, 120)}`;
+          const cloudMemKeys = new Set(mems.map(memKey));
+          setMemories((prev) => {
+            const byKey = new Map<string, CerebroMemory>();
+            for (const m of mems) byKey.set(memKey(m), m);
+            for (const m of prev) {
+              const k = memKey(m);
+              if (!byKey.has(k)) byKey.set(k, m);
+            }
+            return Array.from(byKey.values());
+          });
+          // Promove automaticamente para a nuvem (Firestore) memórias locais criadas offline ou antes do login
+          const localCandidates = localVaultMemoriesRef.current.filter(
+            (m) => m && m.title && m.content && !cloudMemKeys.has(memKey(m))
+          );
+          if (localCandidates.length > 0) {
+            void (async () => {
+              const promoted: CerebroMemory[] = [];
+              for (const lm of localCandidates.slice(0, 100)) {
+                const k = `${fbUser.uid}::${memKey(lm)}`;
+                if (syncedLocalMemKeysRef.current.has(k)) continue;
+                syncedLocalMemKeysRef.current.add(k);
+                try {
+                  const saved = await saveCerebroMemory(fbUser.uid, {
+                    category: lm.category || 'knowledge',
+                    title: lm.title,
+                    content: lm.content,
+                    aliases: lm.aliases,
+                    sourceUrl: lm.sourceUrl,
+                    workspaceId: lm.workspaceId,
+                  });
+                  promoted.push(saved);
+                } catch {
+                  syncedLocalMemKeysRef.current.delete(k);
+                }
+              }
+              if (promoted.length > 0) {
+                setMemories((prev) => {
+                  const promotedKeys = new Set(promoted.map(memKey));
+                  return [
+                    ...promoted,
+                    ...prev.filter((m) => !m.id.startsWith('local_') || !promotedKeys.has(memKey(m))),
+                  ];
+                });
+              }
+            })();
+          }
           setEpisodes((prev) => mergeById(prev, eps));
           setSkills((prev) => mergeById(prev, loadedSkills));
           setMcpServers((prev) => mergeById(prev, mcps));
@@ -1826,16 +2072,48 @@ export default function App() {
 
     let localAgentSaved = false;
     if (agentStatus.connected && agentToken.trim()) {
-      const syncRes = await syncDadosToLocalAgent(agentUrl, agentToken, {
-        memories: nextMemories,
-        skills: nextSkills,
-        episodes,
-        permissions: policy,
-        history: chatThreads,
-        mcpServers: nextMcpServers,
-        evolutionProposals: nextEvolutionProposals,
-      });
-      localAgentSaved = Boolean(syncRes.ok);
+      const settingsSnapshot = {
+        personalityMode,
+        voiceName,
+        vadSensitivity,
+        cognitiveMode,
+        visualTheme,
+        defaultMissionCycles,
+        ghostPilotMaxSteps,
+        defaultWorkspaceId,
+        disabledModules,
+        openRoutingPriority,
+        preferredOpenFamily,
+        crossReviewEnabled,
+        autoEvolutionEnabled,
+        dailyBriefingEnabled,
+      };
+      const [syncRes, backupRes] = await Promise.all([
+        syncDadosToLocalAgent(agentUrl, agentToken, {
+          memories: nextMemories,
+          skills: nextSkills,
+          episodes,
+          permissions: policy,
+          history: chatThreads,
+          settings: settingsSnapshot,
+          mcpServers: nextMcpServers,
+          evolutionProposals: nextEvolutionProposals,
+        }),
+        saveAutoBackupToLocalAgent(agentUrl, agentToken, {
+          schemaVersion: '6.0.0',
+          exportedAt: new Date().toISOString(),
+          settings: settingsSnapshot,
+          permissionPolicy: policy as unknown as Record<string, unknown>,
+          memories: nextMemories,
+          episodes,
+          skills: nextSkills,
+          workspaces,
+          mcpServers: nextMcpServers,
+          evolutionProposals: nextEvolutionProposals,
+          chatThreads,
+        }),
+      ]);
+      localAgentSaved = Boolean(syncRes.ok && backupRes.ok);
     }
 
     return {

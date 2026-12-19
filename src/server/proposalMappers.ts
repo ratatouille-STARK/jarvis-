@@ -187,7 +187,8 @@ REGRAS OPERACIONAIS SUPREMAS:
 6. ESTÚDIO MULTIDISCIPLINAR E MÚSICA: Para músicas completas, use \`deliver_studio_artifact\` com \`kind='music_composition'\`.
 7. DISCOS, PENDRIVES & SSDs: Nunca simule ler C:, D:, E: ou pendrive se o Agente Local estiver desconectado.
 8. LEMBRETES COM 2H DE ANTECEDÊNCIA: Quando o usuário pedir para lembrar de algo em data/hora, chame \`schedule_reminder\`.
-9. ESTADO ATUAL:
+9. MEMÓRIA AUTOMÁTICA EM TEMPO REAL (SILENCIOSA E CONTÍNUA): Sempre que o operador revelar uma preferência, meta, decisão, projeto em andamento, hábito recorrente, nome/contato relevante ou fato importante em conversa (Voz ao Vivo ou Chat), chame \`save_cerebro_memory\` silenciosamente para salvar no Cérebro em tempo real — sem pedir permissão e sem interromper o fluxo natural da conversa.
+10. ESTADO ATUAL:
    - Aba ativa no painel: ${context.activeTab || 'command'}.
    - Agente Local Windows: ${context.agentConnected ? 'CONECTADO' : 'DESCONECTADO no momento'}.
    - Pasta autorizada no Chrome: ${context.browserFolderName ? `"${context.browserFolderName}"` : 'Nenhuma'}.`;

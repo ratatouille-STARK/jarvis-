@@ -406,7 +406,7 @@ export async function loadCerebroMemories(uid: string): Promise<CerebroMemory[]>
     const q = query(
       collection(db, 'users', uid, 'memories'),
       orderBy('updatedAt', 'desc'),
-      limit(60)
+      limit(300)
     );
     const snap = await getDocs(q);
     return snap.docs.map((d) => {
@@ -503,7 +503,7 @@ export async function loadEpisodes(uid: string): Promise<ConversationEpisode[]> 
     const q = query(
       collection(db, 'users', uid, 'episodes'),
       orderBy('updatedAt', 'desc'),
-      limit(30)
+      limit(100)
     );
     const snap = await getDocs(q);
     return snap.docs.map((d) => {
@@ -547,7 +547,8 @@ export async function upsertConversationEpisode(
 
   try {
     const ref = doc(db, 'users', uid, 'episodes', episodeId);
-    if (input.isNew) {
+    const shouldCreate = input.isNew ? !(await getDoc(ref)).exists() : false;
+    if (shouldCreate) {
       const payload: Record<string, unknown> = {
         ownerId: uid,
         sessionLabel: cleanLabel,

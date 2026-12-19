@@ -132,6 +132,7 @@ interface UseCerebroActionsParams {
   dailyBriefingEnabled: boolean;
   setDailyBriefingEnabled: Dispatch<SetStateAction<boolean>>;
   huntThrottleLevel: HuntThrottleLevel;
+  onMemorySaved?: (latestMemories?: CerebroMemory[]) => void;
 }
 
 export function useCerebroActions(params: UseCerebroActionsParams) {
@@ -201,7 +202,21 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
     dailyBriefingEnabled,
     setDailyBriefingEnabled,
     huntThrottleLevel,
+    onMemorySaved,
   } = params;
+
+  const memoriesRef = useRef<CerebroMemory[]>(memories);
+  const inFlightMemoryKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    memoriesRef.current = memories;
+  }, [memories]);
+
+  const getMemoryDedupKey = (mem: { workspaceId?: string; title: string; content: string }) => {
+    const scope = (mem.workspaceId || 'global').trim().toLowerCase() || 'global';
+    const title = String(mem.title || '').trim().toLowerCase();
+    const content = String(mem.content || '').trim().toLowerCase().slice(0, 120);
+    return `${scope}::${title}::${content}`;
+  };
 
   const [cloudProviders, setCloudProviders] = useState<CloudProviderStatus[]>([]);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
@@ -364,22 +379,64 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
     workspaceId?: string;
   }): Promise<CerebroMemory> => {
     const scopeId = inputMem.workspaceId || activeWorkspaceId || 'global';
-    const currentUid = latestContextRef.current.userUid;
-    if (currentUid) {
-      const saved = await saveCerebroMemory(currentUid, { ...inputMem, workspaceId: scopeId });
-      setMemories((prev) => [saved, ...prev]);
-      return saved;
+    const dedupKey = getMemoryDedupKey({ ...inputMem, workspaceId: scopeId });
+    const existing = memoriesRef.current.find(
+      (m) => getMemoryDedupKey(m) === dedupKey
+    );
+    if (existing) return existing;
+    if (inFlightMemoryKeysRef.current.has(dedupKey)) {
+      const now = new Date().toISOString();
+      return {
+        id: `pending_${Date.now()}`,
+        ...inputMem,
+        workspaceId: scopeId,
+        createdAt: now,
+        updatedAt: now,
+      };
     }
-    const now = new Date().toISOString();
-    const localMem: CerebroMemory = {
-      id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      ...inputMem,
-      workspaceId: scopeId,
-      createdAt: now,
-      updatedAt: now,
-    };
-    setMemories((prev) => [localMem, ...prev]);
-    return localMem;
+
+    inFlightMemoryKeysRef.current.add(dedupKey);
+    try {
+      const currentUid = latestContextRef.current.userUid;
+      let savedMem: CerebroMemory;
+      if (currentUid) {
+        try {
+          savedMem = await saveCerebroMemory(currentUid, { ...inputMem, workspaceId: scopeId });
+        } catch {
+          // Fallback local para nunca perder memória em oscilação de rede/Firestore
+          const now = new Date().toISOString();
+          savedMem = {
+            id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            ...inputMem,
+            workspaceId: scopeId,
+            createdAt: now,
+            updatedAt: now,
+          };
+        }
+      } else {
+        const now = new Date().toISOString();
+        savedMem = {
+          id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          ...inputMem,
+          workspaceId: scopeId,
+          createdAt: now,
+          updatedAt: now,
+        };
+      }
+      memoriesRef.current = [savedMem, ...memoriesRef.current.filter((m) => m.id !== savedMem.id)];
+      setMemories((prev) => [savedMem, ...prev.filter((m) => m.id !== savedMem.id)]);
+      // Persiste imediatamente no cofre local (IndexedDB) + pasta dados/ + snapshot automático do PC
+      queueMicrotask(() => {
+        try {
+          onMemorySaved?.(memoriesRef.current);
+        } catch {
+          // Ignora erro de flush secundario
+        }
+      });
+      return savedMem;
+    } finally {
+      inFlightMemoryKeysRef.current.delete(dedupKey);
+    }
   };
 
   const handleSelectWorkspace = (workspaceId: string) => {
@@ -1099,10 +1156,24 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
   ]);
 
   const handleImportBackup = useCallback(
-    async (rawJson: unknown): Promise<{ ok: boolean; message: string }> => {
+    async (
+      rawJson: unknown,
+      options?: { mergeOnly?: boolean }
+    ): Promise<{
+      ok: boolean;
+      message: string;
+      restoredCounts?: {
+        memories: number;
+        episodes: number;
+        skills: number;
+        workspaces: number;
+        mcpServers: number;
+      };
+    }> => {
       if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
         return { ok: false, message: 'Estrutura de backup JSON inválida.' };
       }
+      const mergeOnly = Boolean(options?.mergeOnly);
       const data = rawJson as {
         settings?: Partial<{
           personalityMode: PersonalityMode;
@@ -1137,7 +1208,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       let restoredMcps = 0;
       let restoredWorkspaces = 0;
 
-      if (data.settings && typeof data.settings === 'object') {
+      if (!mergeOnly && data.settings && typeof data.settings === 'object') {
         const s = data.settings;
         if (s.personalityMode) setPersonalityMode(s.personalityMode);
         if (s.voiceName) setVoiceName(s.voiceName);
@@ -1162,7 +1233,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
         }
       }
 
-      if (data.permissionPolicy && typeof data.permissionPolicy === 'object') {
+      if (!mergeOnly && data.permissionPolicy && typeof data.permissionPolicy === 'object') {
         const mergedPolicy: PermissionPolicy = { ...DEFAULT_PERMISSION_POLICY, ...data.permissionPolicy };
         setPolicy(mergedPolicy);
         try {
@@ -1228,11 +1299,11 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       }
 
       if (Array.isArray(data.memories)) {
-        const existingKeys = new Set(memories.map((m) => `${m.title.toLowerCase()}::${m.content.slice(0, 60)}`));
+        const existingKeys = new Set(memoriesRef.current.map((m) => getMemoryDedupKey(m)));
         const newlyAdded: CerebroMemory[] = [];
-        for (const item of data.memories.slice(0, 60)) {
+        for (const item of data.memories.slice(0, 500)) {
           if (!item || !item.title || !item.content) continue;
-          const key = `${String(item.title).toLowerCase()}::${String(item.content).slice(0, 60)}`;
+          const key = getMemoryDedupKey(item);
           if (existingKeys.has(key)) continue;
           existingKeys.add(key);
           if (uid) {
@@ -1261,6 +1332,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
           restoredMems++;
         }
         if (newlyAdded.length > 0) {
+          memoriesRef.current = [...newlyAdded, ...memoriesRef.current];
           setMemories((prev) => [...newlyAdded, ...prev]);
         }
       }
@@ -1268,7 +1340,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       if (Array.isArray(data.episodes)) {
         const existingEpIds = new Set(episodes.map((e) => e.id));
         const newlyAddedEps: ConversationEpisode[] = [];
-        for (const ep of data.episodes.slice(0, 30)) {
+        for (const ep of data.episodes.slice(0, 100)) {
           if (!ep || !ep.transcriptText) continue;
           const epId = ep.id || `ep_imp_${Date.now()}_${restoredEps}`;
           if (existingEpIds.has(epId)) continue;
@@ -1306,7 +1378,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       if (Array.isArray(data.skills)) {
         const existingSk = new Set(skills.map((s) => s.title.toLowerCase()));
         const newlyAddedSk: ValidatedSkill[] = [];
-        for (const sk of data.skills.slice(0, 40)) {
+        for (const sk of data.skills.slice(0, 100)) {
           if (!sk || !sk.title || !sk.validatedScript) continue;
           if (existingSk.has(sk.title.toLowerCase())) continue;
           existingSk.add(sk.title.toLowerCase());
@@ -1342,7 +1414,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       if (Array.isArray(data.mcpServers)) {
         const existingMcp = new Set(mcpServers.map((m) => `${m.name.toLowerCase()}::${m.endpointOrCommand}`));
         const newlyAddedMcp: McpServerConfig[] = [];
-        for (const srv of data.mcpServers.slice(0, 20)) {
+        for (const srv of data.mcpServers.slice(0, 50)) {
           if (!srv || !srv.name || !srv.endpointOrCommand) continue;
           const key = `${srv.name.toLowerCase()}::${srv.endpointOrCommand}`;
           if (existingMcp.has(key)) continue;
@@ -1381,7 +1453,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
         const existingRepos = new Set(evolutionProposals.map((e) => e.repoFullName.toLowerCase()));
         const toAdd = data.evolutionProposals
           .filter((e) => e && e.repoFullName && !existingRepos.has(e.repoFullName.toLowerCase()))
-          .slice(0, 30);
+          .slice(0, 100);
         if (toAdd.length > 0) {
           setEvolutionProposals((prev) => mergeById(prev, toAdd));
         }
@@ -1390,6 +1462,13 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       return {
         ok: true,
         message: `Backup restaurado: ${restoredMems} memórias, ${restoredEps} episódios, ${restoredSkills} skills, ${restoredWorkspaces} workspaces e ${restoredMcps} plugins MCP.`,
+        restoredCounts: {
+          memories: restoredMems,
+          episodes: restoredEps,
+          skills: restoredSkills,
+          workspaces: restoredWorkspaces,
+          mcpServers: restoredMcps,
+        },
       };
     },
     [
