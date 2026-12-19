@@ -103,6 +103,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
     let latestRankings: ModelCategoryRanking[] = [];
     let pendingEvolutionsCache: PendingEvolutionItem[] = [];
     let recentDialogueCache: ChatHistoryInput[] = [];
+    let latestActiveTab = 'command';
     const jobUnsubs: Array<() => void> = [];
     const pendingEvolutionRequests = new Map<
       string,
@@ -148,6 +149,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
           pendingEvolutionsSummary?: string;
           pendingEvolutionsList?: PendingEvolutionItem[];
           pendingActionsSummary?: string;
+          activeTab?: string;
           recentDialogue?: ChatHistoryInput[];
           actionTitle?: string;
           decision?: string;
@@ -186,6 +188,9 @@ export function registerLiveVoiceWs(server: http.Server): void {
           latestRankings = Array.isArray(msg.modelRankings) ? msg.modelRankings : [];
           pendingEvolutionsCache = Array.isArray(msg.pendingEvolutionsList) ? msg.pendingEvolutionsList : [];
           recentDialogueCache = Array.isArray(msg.recentDialogue) ? msg.recentDialogue.slice(-15) : [];
+          if (typeof msg.activeTab === 'string' && msg.activeTab.trim()) {
+            latestActiveTab = msg.activeTab.trim();
+          }
 
           const voiceName =
             typeof msg.voiceName === 'string' && msg.voiceName.trim() ? msg.voiceName.trim() : 'Charon';
@@ -203,6 +208,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
             activeMcpTools: activeMcpCache,
             pendingEvolutionsSummary: msg.pendingEvolutionsSummary,
             pendingActionsSummary: msg.pendingActionsSummary,
+            activeTab: latestActiveTab,
             recentDialogue: recentDialogueCache,
             isLiveVoice: true,
           });
@@ -829,6 +835,9 @@ export function registerLiveVoiceWs(server: http.Server): void {
           if (Array.isArray(msg.recentDialogue)) {
             recentDialogueCache = msg.recentDialogue.slice(-15);
           }
+          if (typeof msg.activeTab === 'string' && msg.activeTab.trim()) {
+            latestActiveTab = msg.activeTab.trim();
+          }
           liveSession.sendContextUpdate({
             systemInstruction: buildSystemInstruction({
               agentConnected: Boolean(msg.agentConnected),
@@ -842,6 +851,7 @@ export function registerLiveVoiceWs(server: http.Server): void {
               activeMcpTools: activeMcpCache,
               pendingEvolutionsSummary: msg.pendingEvolutionsSummary,
               pendingActionsSummary: msg.pendingActionsSummary,
+              activeTab: latestActiveTab,
               recentDialogue: recentDialogueCache,
               isLiveVoice: true,
             }),

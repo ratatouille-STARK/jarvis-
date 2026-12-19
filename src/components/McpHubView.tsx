@@ -454,11 +454,27 @@ export function McpHubView({
 
       {/* Registro Universal de Plugins MCP */}
       <section className="rounded-xl border border-white/[0.07] bg-[#131A29] p-6">
-        <div className="flex items-center gap-2.5">
-          <Blocks className="h-5 w-5 text-amber-400" />
-          <h3 className="font-display text-lg font-semibold text-slate-100">
-            Registro Universal de Plugins MCP (Sob Demanda)
-          </h3>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Blocks className="h-5 w-5 text-amber-400" />
+            <h3 className="font-display text-lg font-semibold text-slate-100">
+              Registro Universal de Plugins MCP (Sob Demanda)
+            </h3>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+            <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 font-medium text-cyan-200">
+              {mcpServers.filter((s) => s.enabled).length} instalado(s) (0 MB ociosos)
+            </span>
+            <span
+              className={`rounded-md border px-2.5 py-1 font-medium ${
+                activeMcpIds.length > 0
+                  ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                  : 'border-white/[0.08] bg-[#0D121D] text-slate-400'
+              }`}
+            >
+              {activeMcpIds.length} ativo(s) agora
+            </span>
+          </div>
         </div>
         <p className="mt-1 text-xs leading-relaxed text-slate-400">
           Conecte servidores Model Context Protocol remotos (<code className="text-cyan-300">https://</code>) direto pela nuvem ou servidores locais (<code className="text-amber-300">stdio</code>) sob demanda com 0 MB em repouso. Todas as chamadas passam pela Fila de Concessão.

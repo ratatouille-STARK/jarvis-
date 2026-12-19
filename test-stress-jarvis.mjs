@@ -278,6 +278,61 @@ async function runSingleRound(roundIdx) {
     assert.equal(loadJson.data.evolutionProposals[0].id, `evo_r${roundIdx}`);
     assert.equal(loadJson.data.settings.round, roundIdx);
 
+    // 4b. Testar /dados/backup-auto (GET inicial -> POST snapshot completo -> arquivo em disco -> GET restauracao)
+    const emptyAutoBackupRes = await fetch(`${baseUrl}/dados/backup-auto`, {
+      headers: {
+        Origin: dynamicOrigin,
+        Authorization: `Bearer ${claimJson.token}`,
+      },
+    });
+    assert.equal(emptyAutoBackupRes.status, 200);
+    const emptyAutoBackupJson = await emptyAutoBackupRes.json();
+    assert.equal(emptyAutoBackupJson.ok, true);
+    assert.equal(emptyAutoBackupJson.exists, false);
+
+    const fullSnapshot = {
+      schemaVersion: '6.0.0',
+      settings: { voiceName: 'Charon', visualTheme: 'jarvis', round: roundIdx },
+      memories: sampleMemories,
+      skills: [{ id: `sk_r${roundIdx}`, title: 'Skill Teste', domain: 'code', summary: 'Resumo', validatedScript: 'echo ok' }],
+      episodes: [{ id: `ep_r${roundIdx}`, sessionLabel: 'Sessão Teste', summary: 'Resumo', transcriptText: '[Você]: oi', turnCount: 2 }],
+      workspaces: [{ id: `ws_r${roundIdx}`, slug: 'projeto-teste', name: 'Projeto Teste' }],
+      mcpServers: sampleMcps,
+      evolutionProposals: sampleEvos,
+      chatThreads: [{ id: 'thread_1', title: 'Conversa', messages: [] }],
+    };
+    const saveAutoBackupRes = await fetch(`${baseUrl}/dados/backup-auto`, {
+      method: 'POST',
+      headers: {
+        Origin: dynamicOrigin,
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${claimJson.token}`,
+      },
+      body: JSON.stringify({ snapshot: fullSnapshot }),
+    });
+    assert.equal(saveAutoBackupRes.status, 200);
+    const saveAutoBackupJson = await saveAutoBackupRes.json();
+    assert.equal(saveAutoBackupJson.ok, true);
+    assert.equal(saveAutoBackupJson.file, 'dados/jarvis-cerebro-auto.json');
+
+    const autoBackupDiskRaw = await fs.readFile(path.join(tmpDir, 'dados/jarvis-cerebro-auto.json'), 'utf8');
+    const autoBackupDisk = JSON.parse(autoBackupDiskRaw);
+    assert.equal(autoBackupDisk.snapshot.workspaces[0].id, `ws_r${roundIdx}`);
+
+    const getAutoBackupRes = await fetch(`${baseUrl}/dados/backup-auto`, {
+      headers: {
+        Origin: dynamicOrigin,
+        Authorization: `Bearer ${claimJson.token}`,
+      },
+    });
+    assert.equal(getAutoBackupRes.status, 200);
+    const getAutoBackupJson = await getAutoBackupRes.json();
+    assert.equal(getAutoBackupJson.ok, true);
+    assert.equal(getAutoBackupJson.exists, true);
+    assert.equal(getAutoBackupJson.snapshot.memories[0].id, `mem_r${roundIdx}`);
+    assert.equal(getAutoBackupJson.snapshot.workspaces[0].name, 'Projeto Teste');
+    assert.equal(getAutoBackupJson.snapshot.settings.voiceName, 'Charon');
+
     const newDynamicAppUrl = `https://aistudio.google.com/apps/stress-account-${roundIdx}?showPreview=true`;
     const appUrlSyncRes = await fetch(`${baseUrl}/config/app-url`, {
       method: 'POST',

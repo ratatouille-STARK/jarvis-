@@ -80,7 +80,10 @@ import {
   executeFileActionInBrowserFolder,
   executeRemoteMcpToolClient,
   executeViaLocalAgent,
+  loadAutoBackupFromLocalAgent,
+  loadDadosFromLocalAgent,
   readDirectoryEntries,
+  saveAutoBackupToLocalAgent,
   scanLocalDrives,
   syncDadosToLocalAgent,
 } from './lib/localBridge';
@@ -308,6 +311,12 @@ export default function App() {
   const jobStreamsRef = useRef<Map<string, EventSource>>(new Map());
   const idleProbeCooldownRef = useRef<number>(0);
   const vaultHydratedRef = useRef<boolean>(false);
+  const [vaultHydrated, setVaultHydrated] = useState(false);
+  const [firestoreHydratedKey, setFirestoreHydratedKey] = useState<string | null>(null);
+  const [autoBackupCheckSettledKey, setAutoBackupCheckSettledKey] = useState<string | null>(null);
+  const autoBackupCheckedKeyRef = useRef<string | null>(null);
+  const memoriesCountRef = useRef<number>(0);
+  const skillsCountRef = useRef<number>(0);
   const userUidRef = useRef<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const sessionEpisodeIdRef = useRef<string>(
@@ -346,11 +355,21 @@ export default function App() {
       aliases?: string;
       sourceUrl?: string;
       workspaceId?: string;
-    }) => Promise<void>
+    }) => Promise<CerebroMemory | void>
   >(async () => {});
-  const handleApproveEvolutionRef = useRef<(proposal: EvolutionProposal) => Promise<void>>(
-    async () => {}
-  );
+  const handleApproveEvolutionRef = useRef<
+    (proposal: EvolutionProposal) => Promise<{
+      createdMcpServer?: McpServerConfig;
+      createdSkill?: ValidatedSkill;
+      createdMemory?: CerebroMemory;
+    } | void>
+  >(async () => {});
+  const handleImportBackupRef = useRef<
+    (rawJson: unknown) => Promise<{ ok: boolean; message: string }>
+  >(async () => ({ ok: false, message: 'Não inicializado.' }));
+
+  memoriesCountRef.current = memories.length;
+  skillsCountRef.current = skills.length;
 
   const activeMcpTools = useMemo(
     () =>
@@ -456,6 +475,7 @@ export default function App() {
     pendingEvolutionsList,
     pendingActionsSummary,
     activeMcpTools,
+    activeTab: 'command' as string,
     recentDialogue: [] as Array<{ role: 'user' | 'model'; text: string }>,
     userUid: user?.uid ?? null,
   });
@@ -618,13 +638,6 @@ export default function App() {
     setUiNotice,
     setHuntThrottleLevel,
     pushProactiveAlert,
-    setMemories,
-    setSkills,
-    setEpisodes,
-    setChatThreads,
-    setPolicy,
-    setMcpServers,
-    setEvolutionProposals,
     voiceStateRef: voiceStateBridgeRef,
     pendingHashWakeRef,
     startLiveVoiceRef,
@@ -762,6 +775,7 @@ export default function App() {
 
   handleAddMemoryRef.current = handleAddMemory;
   handleApproveEvolutionRef.current = handleApproveEvolution;
+  handleImportBackupRef.current = handleImportBackup;
 
   const liveVoice = useLiveVoiceSession({
     agentConnected: agentStatus.connected,
@@ -858,6 +872,7 @@ export default function App() {
       pendingEvolutionsList,
       pendingActionsSummary,
       activeMcpTools,
+      activeTab,
       recentDialogue,
       userUid: user?.uid ?? null,
     };
@@ -893,6 +908,7 @@ export default function App() {
     pendingEvolutionsList,
     pendingActionsSummary,
     activeMcpTools,
+    activeTab,
     messages,
     user,
     voiceState,
@@ -1084,6 +1100,7 @@ export default function App() {
       } finally {
         if (active) {
           vaultHydratedRef.current = true;
+          setVaultHydrated(true);
         }
       }
     })();
@@ -1092,7 +1109,95 @@ export default function App() {
     };
   }, []);
 
-  // Persistencia automatica no IndexedDB (localVault) + sync p/ pasta dados/ do agente local
+  const currentAccountKey = user && user.emailVerified ? user.uid : 'anon';
+  const restoreSessionKey =
+    vaultHydrated &&
+    authReady &&
+    firestoreHydratedKey === currentAccountKey &&
+    agentStatus.connected &&
+    agentToken.trim()
+      ? `${currentAccountKey}::${agentStatus.url}::${agentStatus.dirHash || 'local'}`
+      : null;
+
+  useEffect(() => {
+    if (!agentStatus.connected) {
+      autoBackupCheckedKeyRef.current = null;
+      setAutoBackupCheckSettledKey(null);
+    }
+  }, [agentStatus.connected]);
+
+  // Ao conectar no Agente Local (8765) ou trocar de conta, consulta GET /dados/backup-auto e restaura automaticamente se o Cerebro estiver vazio
+  useEffect(() => {
+    if (!restoreSessionKey) return;
+    if (autoBackupCheckedKeyRef.current === restoreSessionKey) return;
+    autoBackupCheckedKeyRef.current = restoreSessionKey;
+
+    let active = true;
+    void (async () => {
+      try {
+        const autoRes = await loadAutoBackupFromLocalAgent(agentUrl, agentToken);
+        if (!active) return;
+
+        const isCerebroEmpty = memoriesCountRef.current === 0 && skillsCountRef.current === 0;
+        if (isCerebroEmpty) {
+          if (autoRes.ok && autoRes.exists && autoRes.snapshot) {
+            const snap = autoRes.snapshot;
+            const hasRestoreData =
+              (Array.isArray(snap.memories) && snap.memories.length > 0) ||
+              (Array.isArray(snap.skills) && snap.skills.length > 0) ||
+              (Array.isArray(snap.episodes) && snap.episodes.length > 0) ||
+              (Array.isArray(snap.workspaces) && snap.workspaces.length > 0) ||
+              (Array.isArray(snap.mcpServers) && snap.mcpServers.length > 0) ||
+              (Array.isArray(snap.chatThreads) && snap.chatThreads.length > 0) ||
+              Boolean(snap.settings && Object.keys(snap.settings).length > 0);
+            if (hasRestoreData) {
+              const imported = await handleImportBackupRef.current(snap);
+              if (active && imported.ok) {
+                setUiNotice('Cérebro restaurado automaticamente do backup local');
+              }
+            }
+          } else {
+            const legacyDados = await loadDadosFromLocalAgent(agentUrl, agentToken);
+            if (active && legacyDados.ok && legacyDados.data) {
+              const d = legacyDados.data;
+              const hasLegacy =
+                (Array.isArray(d.memories) && d.memories.length > 0) ||
+                (Array.isArray(d.skills) && d.skills.length > 0) ||
+                (Array.isArray(d.episodes) && d.episodes.length > 0);
+              if (hasLegacy) {
+                const imported = await handleImportBackupRef.current({
+                  memories: d.memories,
+                  skills: d.skills,
+                  episodes: d.episodes,
+                  mcpServers: d.mcpServers,
+                  evolutionProposals: d.evolutionProposals,
+                  chatThreads: d.history,
+                  settings: d.settings,
+                  permissionPolicy:
+                    d.permissions && typeof d.permissions === 'object'
+                      ? (d.permissions as Record<string, unknown>)
+                      : undefined,
+                });
+                if (active && imported.ok) {
+                  setUiNotice('Cérebro restaurado automaticamente do backup local');
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        if (active) {
+          setAutoBackupCheckSettledKey(restoreSessionKey);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [restoreSessionKey, agentUrl, agentToken]);
+
+  // Persistencia automatica no IndexedDB (localVault) + sync pasta dados/ + snapshot automatico continuo em dados/jarvis-cerebro-auto.json
   useEffect(() => {
     if (!vaultHydratedRef.current) return;
     const settingsSnapshot = {
@@ -1102,6 +1207,9 @@ export default function App() {
       cognitiveMode,
       visualTheme,
       defaultMissionCycles,
+      ghostPilotMaxSteps,
+      defaultWorkspaceId,
+      disabledModules,
       openRoutingPriority,
       preferredOpenFamily,
       crossReviewEnabled,
@@ -1125,7 +1233,14 @@ export default function App() {
     }, 450);
 
     let agentSyncTimer: number | undefined;
-    if (agentStatus.connected && agentToken.trim()) {
+    let autoBackupTimer: number | undefined;
+    const canSyncToAgent =
+      agentStatus.connected &&
+      agentToken.trim() &&
+      Boolean(restoreSessionKey) &&
+      autoBackupCheckSettledKey === restoreSessionKey;
+
+    if (canSyncToAgent) {
       agentSyncTimer = window.setTimeout(() => {
         void syncDadosToLocalAgent(agentUrl, agentToken, {
           memories,
@@ -1138,16 +1253,45 @@ export default function App() {
           evolutionProposals,
         });
       }, 1200);
+
+      const hasMeaningfulSnapshotData =
+        memories.length > 0 ||
+        skills.length > 0 ||
+        episodes.length > 0 ||
+        workspaces.length > 0 ||
+        mcpServers.length > 0 ||
+        evolutionProposals.length > 0 ||
+        chatThreads.some((t) => Array.isArray(t.messages) && t.messages.length > 1);
+
+      if (hasMeaningfulSnapshotData) {
+        autoBackupTimer = window.setTimeout(() => {
+          void saveAutoBackupToLocalAgent(agentUrl, agentToken, {
+            schemaVersion: '6.0.0',
+            exportedAt: new Date().toISOString(),
+            settings: settingsSnapshot,
+            permissionPolicy: policy as unknown as Record<string, unknown>,
+            memories,
+            episodes,
+            skills,
+            workspaces,
+            mcpServers,
+            evolutionProposals,
+            chatThreads,
+          });
+        }, 1500);
+      }
     }
 
     return () => {
       clearTimeout(vaultTimer);
       if (agentSyncTimer !== undefined) clearTimeout(agentSyncTimer);
+      if (autoBackupTimer !== undefined) clearTimeout(autoBackupTimer);
     };
   }, [
     memories,
     episodes,
     skills,
+    workspaces,
     mcpServers,
     auditLog,
     chatThreads,
@@ -1160,6 +1304,9 @@ export default function App() {
     cognitiveMode,
     visualTheme,
     defaultMissionCycles,
+    ghostPilotMaxSteps,
+    defaultWorkspaceId,
+    disabledModules,
     openRoutingPriority,
     preferredOpenFamily,
     crossReviewEnabled,
@@ -1168,6 +1315,8 @@ export default function App() {
     agentStatus.connected,
     agentUrl,
     agentToken,
+    restoreSessionKey,
+    autoBackupCheckSettledKey,
   ]);
 
   useEffect(() => {
@@ -1213,6 +1362,7 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setUser(fbUser);
       setAuthReady(true);
+      setFirestoreHydratedKey(null);
       userUidRef.current = fbUser && fbUser.emailVerified ? fbUser.uid : null;
       if (fbUser && fbUser.emailVerified) {
         setAuthDomainNotice(null);
@@ -1288,7 +1438,11 @@ export default function App() {
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Erro ao carregar dados do Cerebro.';
           setUiNotice(msg);
+        } finally {
+          setFirestoreHydratedKey(fbUser.uid);
         }
+      } else {
+        setFirestoreHydratedKey('anon');
       }
     });
     return unsub;
@@ -1633,16 +1787,35 @@ export default function App() {
     const integratedTitles: string[] = [];
     const rejectedTitles: string[] = [];
     const targetIdSet = new Set(targets.map((t) => t.id));
+    const addedMemories: CerebroMemory[] = [];
+    const addedSkills: ValidatedSkill[] = [];
+    const addedMcps: McpServerConfig[] = [];
 
     for (const proposal of targets) {
       if (decision.mode === 'approve') {
-        await handleApproveEvolution(proposal);
+        const res = await handleApproveEvolution(proposal);
+        if (res?.createdMemory) addedMemories.push(res.createdMemory);
+        if (res?.createdSkill) addedSkills.push(res.createdSkill);
+        if (res?.createdMcpServer) addedMcps.push(res.createdMcpServer);
         integratedTitles.push(proposal.title);
       } else {
         await handleRejectEvolution(proposal);
         rejectedTitles.push(proposal.title);
       }
     }
+
+    const nextMemories = [
+      ...addedMemories,
+      ...memories.filter((m) => !addedMemories.some((a) => a.id === m.id)),
+    ];
+    const nextSkills = [
+      ...addedSkills,
+      ...skills.filter((s) => !addedSkills.some((a) => a.id === s.id)),
+    ];
+    const nextMcpServers = [
+      ...addedMcps,
+      ...mcpServers.filter((m) => !addedMcps.some((a) => a.id === m.id)),
+    ];
 
     const nextEvolutionProposals = evolutionProposals.map((e) =>
       targetIdSet.has(e.id)
@@ -1654,12 +1827,12 @@ export default function App() {
     let localAgentSaved = false;
     if (agentStatus.connected && agentToken.trim()) {
       const syncRes = await syncDadosToLocalAgent(agentUrl, agentToken, {
-        memories,
-        skills,
+        memories: nextMemories,
+        skills: nextSkills,
         episodes,
         permissions: policy,
         history: chatThreads,
-        mcpServers,
+        mcpServers: nextMcpServers,
         evolutionProposals: nextEvolutionProposals,
       });
       localAgentSaved = Boolean(syncRes.ok);

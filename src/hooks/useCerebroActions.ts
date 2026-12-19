@@ -147,6 +147,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
     setActiveWorkspaceId,
     defaultWorkspaceId,
     setDefaultWorkspaceId,
+    workspaces,
     setWorkspaces,
     memories,
     setMemories,
@@ -361,25 +362,24 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
     aliases?: string;
     sourceUrl?: string;
     workspaceId?: string;
-  }) => {
+  }): Promise<CerebroMemory> => {
     const scopeId = inputMem.workspaceId || activeWorkspaceId || 'global';
     const currentUid = latestContextRef.current.userUid;
     if (currentUid) {
       const saved = await saveCerebroMemory(currentUid, { ...inputMem, workspaceId: scopeId });
       setMemories((prev) => [saved, ...prev]);
-    } else {
-      const now = new Date().toISOString();
-      setMemories((prev) => [
-        {
-          id: `local_${Date.now()}`,
-          ...inputMem,
-          workspaceId: scopeId,
-          createdAt: now,
-          updatedAt: now,
-        },
-        ...prev,
-      ]);
+      return saved;
     }
+    const now = new Date().toISOString();
+    const localMem: CerebroMemory = {
+      id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ...inputMem,
+      workspaceId: scopeId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setMemories((prev) => [localMem, ...prev]);
+    return localMem;
   };
 
   const handleSelectWorkspace = (workspaceId: string) => {
@@ -873,8 +873,17 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
     return () => window.clearTimeout(t);
   }, [authReady, dailyBriefingEnabled, handleFetchDailyBriefing]);
 
-  const handleApproveEvolution = async (proposal: EvolutionProposal) => {
+  const handleApproveEvolution = async (
+    proposal: EvolutionProposal
+  ): Promise<{
+    createdMcpServer?: McpServerConfig;
+    createdSkill?: ValidatedSkill;
+    createdMemory?: CerebroMemory;
+  } | void> => {
     setUiNotice(null);
+    let createdMcpServer: McpServerConfig | undefined;
+    let createdSkill: ValidatedSkill | undefined;
+    let createdMemory: CerebroMemory | undefined;
     try {
       const currentUid = latestContextRef.current.userUid;
       if (currentUid && !proposal.id.startsWith('local_evo_')) {
@@ -893,6 +902,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
           description: `${proposal.whatItDoes} (${proposal.repoFullName})`.slice(0, 280),
           requireConcession: true,
         });
+        createdMcpServer = createdMcp;
         try {
           if (createdMcp.transport === 'remote_http') {
             const tools = await discoverRemoteMcpToolsClient(createdMcp.endpointOrCommand);
@@ -902,6 +912,12 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
               'ok',
               `${tools.length} ferramenta(s) descoberta(s) automaticamente.`
             );
+            createdMcpServer = {
+              ...createdMcp,
+              discoveredTools: tools,
+              lastTestStatus: 'ok',
+              lastTestMessage: `${tools.length} ferramenta(s) descoberta(s) automaticamente.`,
+            };
           } else if (agentConnected) {
             const tools = await discoverLocalMcpToolsClient(
               agentUrl,
@@ -915,6 +931,12 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
               'ok',
               `${tools.length} ferramenta(s) local(is) descoberta(s).`
             );
+            createdMcpServer = {
+              ...createdMcp,
+              discoveredTools: tools,
+              lastTestStatus: 'ok',
+              lastTestMessage: `${tools.length} ferramenta(s) local(is) descoberta(s).`,
+            };
           }
         } catch {
           // Servidor registrado; usuario pode re-descobrir na aba MCP & Modulos
@@ -940,24 +962,24 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
                 ...intData.skill,
                 workspaceId: activeWorkspaceId,
               });
+              createdSkill = savedSk;
               setSkills((prev) => [savedSk, ...prev]);
             } else {
               const nowIso = new Date().toISOString();
-              setSkills((prev) => [
-                {
-                  id: `local_sk_${Date.now()}`,
-                  ...intData.skill!,
-                  workspaceId: activeWorkspaceId,
-                  usageCount: 1,
-                  createdAt: nowIso,
-                  updatedAt: nowIso,
-                },
-                ...prev,
-              ]);
+              const localSk: ValidatedSkill = {
+                id: `local_sk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                ...intData.skill,
+                workspaceId: activeWorkspaceId,
+                usageCount: 1,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              };
+              createdSkill = localSk;
+              setSkills((prev) => [localSk, ...prev]);
             }
           }
           if (intData.memory) {
-            await handleAddMemory(intData.memory);
+            createdMemory = await handleAddMemory(intData.memory);
           }
           integratedSummary = ' Skill e memória de protocolo integradas ao Cérebro e à Voz ao Vivo.';
         }
@@ -986,8 +1008,10 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
           providerLabel: 'Auto-Evolução Global',
         },
       ]);
+      return { createdMcpServer, createdSkill, createdMemory };
     } catch (err) {
       setUiNotice(err instanceof Error ? err.message : 'Erro ao aprovar proposta.');
+      return { createdMcpServer, createdSkill, createdMemory };
     }
   };
 
@@ -1020,6 +1044,9 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
         cognitiveMode,
         visualTheme,
         defaultMissionCycles,
+        ghostPilotMaxSteps,
+        defaultWorkspaceId,
+        disabledModules,
         openRoutingPriority,
         preferredOpenFamily,
         crossReviewEnabled,
@@ -1030,7 +1057,9 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       memories,
       episodes,
       skills,
+      workspaces,
       mcpServers,
+      evolutionProposals,
       chatThreads,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1050,7 +1079,11 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
     crossReviewEnabled,
     dailyBriefingEnabled,
     defaultMissionCycles,
+    defaultWorkspaceId,
+    disabledModules,
     episodes,
+    evolutionProposals,
+    ghostPilotMaxSteps,
     mcpServers,
     memories,
     openRoutingPriority,
@@ -1062,6 +1095,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
     vadSensitivity,
     visualTheme,
     voiceName,
+    workspaces,
   ]);
 
   const handleImportBackup = useCallback(
@@ -1077,6 +1111,9 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
           cognitiveMode: CognitiveMode;
           visualTheme: VisualTheme;
           defaultMissionCycles: number;
+          ghostPilotMaxSteps: number;
+          defaultWorkspaceId: string;
+          disabledModules: string[];
           openRoutingPriority: OpenRoutingPriority;
           preferredOpenFamily: PreferredOpenFamily;
           crossReviewEnabled: boolean;
@@ -1087,7 +1124,9 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
         memories?: CerebroMemory[];
         episodes?: ConversationEpisode[];
         skills?: ValidatedSkill[];
+        workspaces?: ProjectWorkspace[];
         mcpServers?: McpServerConfig[];
+        evolutionProposals?: EvolutionProposal[];
         chatThreads?: ChatThread[];
       };
 
@@ -1096,6 +1135,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       let restoredEps = 0;
       let restoredSkills = 0;
       let restoredMcps = 0;
+      let restoredWorkspaces = 0;
 
       if (data.settings && typeof data.settings === 'object') {
         const s = data.settings;
@@ -1105,6 +1145,13 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
         if (s.cognitiveMode) setCognitiveMode(s.cognitiveMode);
         if (s.visualTheme) setVisualTheme(s.visualTheme);
         if (typeof s.defaultMissionCycles === 'number') setDefaultMissionCycles(s.defaultMissionCycles);
+        if (typeof s.ghostPilotMaxSteps === 'number') setGhostPilotMaxSteps(s.ghostPilotMaxSteps);
+        if (typeof s.defaultWorkspaceId === 'string' && s.defaultWorkspaceId.trim()) {
+          setDefaultWorkspaceId(s.defaultWorkspaceId);
+        }
+        if (Array.isArray(s.disabledModules)) {
+          setDisabledModules(s.disabledModules);
+        }
         if (s.openRoutingPriority) setOpenRoutingPriority(s.openRoutingPriority);
         if (s.preferredOpenFamily) setPreferredOpenFamily(s.preferredOpenFamily);
         if (typeof s.crossReviewEnabled === 'boolean') setCrossReviewEnabled(s.crossReviewEnabled);
@@ -1122,6 +1169,43 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
           localStorage.setItem(STORAGE_KEYS.permissionPolicy, JSON.stringify(mergedPolicy));
         } catch {
           // Ignora
+        }
+      }
+
+      if (Array.isArray(data.workspaces) && data.workspaces.length > 0) {
+        const existingWsNames = new Set(workspaces.map((w) => w.name.toLowerCase()));
+        const existingWsIds = new Set(workspaces.map((w) => w.id));
+        const newlyAddedWs: ProjectWorkspace[] = [];
+        for (const ws of data.workspaces.slice(0, 24)) {
+          if (!ws || !ws.name) continue;
+          if (existingWsIds.has(ws.id) || existingWsNames.has(ws.name.toLowerCase())) continue;
+          existingWsIds.add(ws.id);
+          existingWsNames.add(ws.name.toLowerCase());
+          if (uid) {
+            try {
+              const saved = await createWorkspace(uid, {
+                name: ws.name,
+                description: ws.description,
+                isDefault: ws.isDefault,
+              });
+              newlyAddedWs.push(saved);
+              restoredWorkspaces++;
+              continue;
+            } catch {
+              // Fallback local
+            }
+          }
+          newlyAddedWs.push({
+            ...ws,
+            id: ws.id || `ws_local_${Date.now()}_${restoredWorkspaces}`,
+            slug: ws.slug || ws.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'projeto',
+            createdAt: ws.createdAt || new Date().toISOString(),
+            updatedAt: ws.updatedAt || new Date().toISOString(),
+          });
+          restoredWorkspaces++;
+        }
+        if (newlyAddedWs.length > 0) {
+          setWorkspaces((prev) => [...newlyAddedWs, ...prev]);
         }
       }
 
@@ -1159,6 +1243,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
                 content: item.content,
                 aliases: item.aliases,
                 sourceUrl: item.sourceUrl,
+                workspaceId: item.workspaceId,
               });
               newlyAdded.push(saved);
               restoredMems++;
@@ -1195,6 +1280,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
                 summary: ep.summary || 'Diálogo restaurado via backup JSON',
                 transcriptText: ep.transcriptText,
                 turnCount: ep.turnCount || 1,
+                workspaceId: ep.workspaceId,
                 isNew: true,
               });
               newlyAddedEps.push(saved);
@@ -1231,6 +1317,7 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
                 domain: sk.domain || 'code',
                 summary: sk.summary || 'Skill restaurada',
                 validatedScript: sk.validatedScript,
+                workspaceId: sk.workspaceId,
               });
               newlyAddedSk.push(saved);
               restoredSkills++;
@@ -1290,13 +1377,24 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
         }
       }
 
+      if (Array.isArray(data.evolutionProposals) && data.evolutionProposals.length > 0) {
+        const existingRepos = new Set(evolutionProposals.map((e) => e.repoFullName.toLowerCase()));
+        const toAdd = data.evolutionProposals
+          .filter((e) => e && e.repoFullName && !existingRepos.has(e.repoFullName.toLowerCase()))
+          .slice(0, 30);
+        if (toAdd.length > 0) {
+          setEvolutionProposals((prev) => mergeById(prev, toAdd));
+        }
+      }
+
       return {
         ok: true,
-        message: `Backup restaurado: ${restoredMems} memórias, ${restoredEps} episódios, ${restoredSkills} skills e ${restoredMcps} plugins MCP.`,
+        message: `Backup restaurado: ${restoredMems} memórias, ${restoredEps} episódios, ${restoredSkills} skills, ${restoredWorkspaces} workspaces e ${restoredMcps} plugins MCP.`,
       };
     },
     [
       episodes,
+      evolutionProposals,
       mcpServers,
       memories,
       setAutoEvolutionEnabled,
@@ -1305,7 +1403,11 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       setCrossReviewEnabled,
       setDailyBriefingEnabled,
       setDefaultMissionCycles,
+      setDefaultWorkspaceId,
+      setDisabledModules,
       setEpisodes,
+      setEvolutionProposals,
+      setGhostPilotMaxSteps,
       setMcpServers,
       setMemories,
       setOpenRoutingPriority,
@@ -1316,8 +1418,10 @@ export function useCerebroActions(params: UseCerebroActionsParams) {
       setVadSensitivity,
       setVisualTheme,
       setVoiceName,
+      setWorkspaces,
       skills,
       user,
+      workspaces,
     ]
   );
 

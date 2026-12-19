@@ -1,47 +1,26 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { detectInitialAiStudioAppUrl, isValidAiStudioAppUrl } from '../lib/agentPackage';
-import {
-  DEFAULT_PERMISSION_POLICY,
-  STORAGE_KEYS,
-  isSafeLocalAgentUrl,
-  isVersionBelow,
-} from '../lib/appHelpers';
+import { STORAGE_KEYS, isSafeLocalAgentUrl, isVersionBelow } from '../lib/appHelpers';
 import {
   checkLocalAgentStatus,
   claimLocalAgentPair,
   discoverLocalAgentUrl,
-  loadDadosFromLocalAgent,
   readDirectoryEntries,
   scanLocalDrives,
   setLocalAgentWakeControl,
   syncLocalAgentAppUrl,
 } from '../lib/localBridge';
-import { mergeById } from '../lib/localVault';
 import type {
   BrowserFolderEntry,
-  CerebroMemory,
-  ChatThread,
-  ConversationEpisode,
-  EvolutionProposal,
   HuntThrottleLevel,
   LiveVoiceState,
   LocalAgentStatus,
-  McpServerConfig,
-  PermissionPolicy,
-  ValidatedSkill,
 } from '../types/jarvis';
 
 interface UseLocalAgentBridgeParams {
   setUiNotice: Dispatch<SetStateAction<string | null>>;
   setHuntThrottleLevel: Dispatch<SetStateAction<HuntThrottleLevel>>;
   pushProactiveAlert: (noticeText: string, chatText?: string) => void;
-  setMemories: Dispatch<SetStateAction<CerebroMemory[]>>;
-  setSkills: Dispatch<SetStateAction<ValidatedSkill[]>>;
-  setEpisodes: Dispatch<SetStateAction<ConversationEpisode[]>>;
-  setChatThreads: Dispatch<SetStateAction<ChatThread[]>>;
-  setPolicy: Dispatch<SetStateAction<PermissionPolicy>>;
-  setMcpServers?: Dispatch<SetStateAction<McpServerConfig[]>>;
-  setEvolutionProposals?: Dispatch<SetStateAction<EvolutionProposal[]>>;
   voiceStateRef: MutableRefObject<LiveVoiceState>;
   pendingHashWakeRef: MutableRefObject<boolean>;
   startLiveVoiceRef: MutableRefObject<(initialWakeTrailingText?: string) => Promise<void>>;
@@ -52,13 +31,6 @@ export function useLocalAgentBridge({
   setUiNotice,
   setHuntThrottleLevel,
   pushProactiveAlert,
-  setMemories,
-  setSkills,
-  setEpisodes,
-  setChatThreads,
-  setPolicy,
-  setMcpServers,
-  setEvolutionProposals,
   voiceStateRef,
   pendingHashWakeRef,
   startLiveVoiceRef,
@@ -98,7 +70,6 @@ export function useLocalAgentBridge({
 
   const initialDrivesScannedRef = useRef<boolean>(false);
   const outdatedAgentWarnedRef = useRef<boolean>(false);
-  const dadosLoadedForSessionRef = useRef<string | null>(null);
   const urlSyncedForSessionRef = useRef<string | null>(null);
   const lastHandledWakeIdRef = useRef('');
   const checkInFlightRef = useRef<boolean>(false);
@@ -244,48 +215,9 @@ export function useLocalAgentBridge({
 
         setAgentStatus(status);
         if (!status.connected) {
-          dadosLoadedForSessionRef.current = null;
           urlSyncedForSessionRef.current = null;
         } else {
           const sessionKey = `${status.url}::${status.dirHash || 'local'}`;
-          if (status.dadosSyncReady && dadosLoadedForSessionRef.current !== sessionKey) {
-            dadosLoadedForSessionRef.current = sessionKey;
-            void loadDadosFromLocalAgent(status.url, activeToken).then((loaded) => {
-              if (!loaded.ok || !loaded.data) return;
-              const d = loaded.data;
-              if (Array.isArray(d.memories) && d.memories.length > 0) {
-                setMemories((prev) => mergeById(prev, d.memories as CerebroMemory[]));
-              }
-              if (Array.isArray(d.skills) && d.skills.length > 0) {
-                setSkills((prev) => mergeById(prev, d.skills as ValidatedSkill[]));
-              }
-              if (Array.isArray(d.episodes) && d.episodes.length > 0) {
-                setEpisodes((prev) => mergeById(prev, d.episodes as ConversationEpisode[]));
-              }
-              if (Array.isArray(d.mcpServers) && d.mcpServers.length > 0 && setMcpServers) {
-                setMcpServers((prev) => mergeById(prev, d.mcpServers as McpServerConfig[]));
-              }
-              if (
-                Array.isArray(d.evolutionProposals) &&
-                d.evolutionProposals.length > 0 &&
-                setEvolutionProposals
-              ) {
-                setEvolutionProposals((prev) =>
-                  mergeById(prev, d.evolutionProposals as EvolutionProposal[])
-                );
-              }
-              if (Array.isArray(d.history) && d.history.length > 0) {
-                setChatThreads((prev) => mergeById(prev, d.history as ChatThread[]).slice(0, 40));
-              }
-              if (d.permissions && typeof d.permissions === 'object') {
-                setPolicy((prev) => ({
-                  ...DEFAULT_PERMISSION_POLICY,
-                  ...prev,
-                  ...(d.permissions as Partial<PermissionPolicy>),
-                }));
-              }
-            });
-          }
 
           if (urlSyncedForSessionRef.current !== sessionKey) {
             urlSyncedForSessionRef.current = sessionKey;
@@ -348,13 +280,6 @@ export function useLocalAgentBridge({
       agentToken,
       agentUrl,
       aiStudioAppUrl,
-      setChatThreads,
-      setEpisodes,
-      setEvolutionProposals,
-      setMcpServers,
-      setMemories,
-      setPolicy,
-      setSkills,
       setUiNotice,
       startLiveVoiceRef,
       stopLiveVoiceRef,

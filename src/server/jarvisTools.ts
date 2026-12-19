@@ -50,6 +50,7 @@ export function createJarvisTools(forLive: boolean): FunctionDeclaration[] {
         properties: {
           action: {
             type: Type.STRING,
+            enum: ['search_youtube', 'open_url'],
             description: "Use 'search_youtube' para localizar e abrir o vídeo exato no YouTube ou 'open_url' para abrir um link direto.",
           },
           queryOrUrl: {
@@ -82,6 +83,19 @@ export function createJarvisTools(forLive: boolean): FunctionDeclaration[] {
         properties: {
           command: {
             type: Type.STRING,
+            enum: [
+              'skip_ad',
+              'enter_fullscreen',
+              'exit_fullscreen',
+              'toggle_fullscreen',
+              'toggle_play_pause',
+              'seek_forward',
+              'seek_backward',
+              'next_tab',
+              'prev_tab',
+              'open_tab',
+              'close_tab',
+            ],
             description:
               "Comando exato: 'skip_ad', 'enter_fullscreen', 'exit_fullscreen', 'toggle_fullscreen', 'toggle_play_pause', 'seek_forward', 'seek_backward', 'next_tab', 'prev_tab', 'open_tab' ou 'close_tab'.",
           },

@@ -64,6 +64,7 @@ export function buildSystemInstruction(context: {
   activeMcpTools?: ActiveMcpSummary[];
   pendingEvolutionsSummary?: string;
   pendingActionsSummary?: string;
+  activeTab?: string;
   disabledModules?: string[];
   recentDialogue?: ChatHistoryInput[];
   isLiveVoice?: boolean;
@@ -187,6 +188,7 @@ REGRAS OPERACIONAIS SUPREMAS:
 7. DISCOS, PENDRIVES & SSDs: Nunca simule ler C:, D:, E: ou pendrive se o Agente Local estiver desconectado.
 8. LEMBRETES COM 2H DE ANTECEDÊNCIA: Quando o usuário pedir para lembrar de algo em data/hora, chame \`schedule_reminder\`.
 9. ESTADO ATUAL:
+   - Aba ativa no painel: ${context.activeTab || 'command'}.
    - Agente Local Windows: ${context.agentConnected ? 'CONECTADO' : 'DESCONECTADO no momento'}.
    - Pasta autorizada no Chrome: ${context.browserFolderName ? `"${context.browserFolderName}"` : 'Nenhuma'}.`;
 }

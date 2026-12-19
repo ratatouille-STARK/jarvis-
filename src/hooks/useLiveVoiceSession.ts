@@ -73,7 +73,7 @@ interface UseLiveVoiceSessionParams {
     aliases?: string;
     sourceUrl?: string;
     workspaceId?: string;
-  }) => Promise<void>>;
+  }) => Promise<CerebroMemory | void>>;
   persistReminderRecord: (inputRem: {
     title: string;
     details?: string;
@@ -154,6 +154,15 @@ export function useLiveVoiceSession({
   const voiceStateRef = useRef<LiveVoiceState>('disconnected');
   const voiceListenPolicyRef = useRef<VoiceListenPolicy>(voiceListenPolicy);
   const announcedEvolutionIdsRef = useRef<Set<string>>(new Set());
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptsRef = useRef(0);
+  const nextReconnectAllowedAtRef = useRef(0);
+  const startInFlightRef = useRef(false);
+  const intentionalStopReasonRef = useRef<'manual' | 'idle_standby' | 'config_error' | null>(null);
+  const webLockReleaseRef = useRef<(() => void) | null>(null);
+  const webLockAcquireActiveRef = useRef(false);
+  const bargeInFramesRef = useRef(0);
+  const bargeInIgnoreAudioUntilRef = useRef(0);
 
   useEffect(() => {
     voiceStateRef.current = voiceState;
@@ -168,6 +177,48 @@ export function useLiveVoiceSession({
     }
   }, [voiceListenPolicy]);
 
+  // Mantém um Web Lock exclusivo ativo durante Voz ao Vivo ou escuta contínua para impedir o navegador de suspender/congelar a aba em segundo plano
+  useEffect(() => {
+    const shouldHoldLock = voiceState !== 'disconnected' || voiceListenPolicy !== 'manual';
+    if (shouldHoldLock) {
+      if (
+        !webLockReleaseRef.current &&
+        !webLockAcquireActiveRef.current &&
+        typeof navigator !== 'undefined' &&
+        navigator.locks?.request
+      ) {
+        webLockAcquireActiveRef.current = true;
+        void navigator.locks
+          .request('jarvis-live-keepalive', { mode: 'exclusive' }, () => {
+            return new Promise<void>((resolve) => {
+              webLockReleaseRef.current = resolve;
+              webLockAcquireActiveRef.current = false;
+            });
+          })
+          .catch(() => {
+            webLockAcquireActiveRef.current = false;
+          });
+      }
+    } else if (webLockReleaseRef.current) {
+      webLockReleaseRef.current();
+      webLockReleaseRef.current = null;
+    }
+  }, [voiceState, voiceListenPolicy]);
+
+  // Keep-alive leve para garantir que AudioContexts não fiquem suspensos quando o Jarvis abre outras abas (ex: YouTube)
+  useEffect(() => {
+    if (voiceState === 'disconnected' || voiceState === 'standby_wake') return;
+    const keepAliveTimer = setInterval(() => {
+      if (inputAudioCtxRef.current && inputAudioCtxRef.current.state === 'suspended') {
+        void inputAudioCtxRef.current.resume().catch(() => {});
+      }
+      if (outputAudioCtxRef.current && outputAudioCtxRef.current.state === 'suspended') {
+        void outputAudioCtxRef.current.resume().catch(() => {});
+      }
+    }, 3500);
+    return () => clearInterval(keepAliveTimer);
+  }, [voiceState]);
+
   const stopPlaybackQueue = useCallback(() => {
     for (const src of activeSourcesRef.current) {
       try {
@@ -177,9 +228,19 @@ export function useLiveVoiceSession({
       }
     }
     activeSourcesRef.current.clear();
-    nextStartTimeRef.current = 0;
+    const outCtx = outputAudioCtxRef.current;
+    nextStartTimeRef.current = outCtx ? outCtx.currentTime : 0;
     outputLevelRef.current = 0;
   }, []);
+
+  const triggerLocalBargeIn = useCallback(() => {
+    bargeInFramesRef.current = 0;
+    bargeInIgnoreAudioUntilRef.current = Date.now() + 450;
+    stopPlaybackQueue();
+    const nextVisual = isHoldPausedRef.current ? 'paused' : 'listening';
+    voiceStateRef.current = nextVisual;
+    setVoiceState(nextVisual);
+  }, [stopPlaybackQueue]);
 
   const stopLocalWakeStandby = useCallback(() => {
     if (wakeListenerRef.current) {
@@ -194,6 +255,8 @@ export function useLiveVoiceSession({
 
   const stopLiveAudioResourcesOnly = useCallback(() => {
     stopPlaybackQueue();
+    bargeInFramesRef.current = 0;
+    bargeInIgnoreAudioUntilRef.current = 0;
     if (micCaptureRef.current) {
       micCaptureRef.current.stop();
       micCaptureRef.current = null;
@@ -222,13 +285,23 @@ export function useLiveVoiceSession({
     outputLevelRef.current = 0;
     isHoldPausedRef.current = false;
     setIsHoldPaused(false);
-  }, [stopPlaybackQueue]);
+  }, [stopPlaybackQueue, wsRef]);
 
   const stopLiveVoice = useCallback(
-    (manual = false) => {
+    (manual = false, reason?: 'manual' | 'idle_standby' | 'config_error') => {
       manualVoiceStopRef.current = manual;
+      intentionalStopReasonRef.current = manual ? 'manual' : reason || 'idle_standby';
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (manual) {
+        reconnectAttemptsRef.current = 0;
+        nextReconnectAllowedAtRef.current = 0;
+      }
       stopLocalWakeStandby();
       stopLiveAudioResourcesOnly();
+      voiceStateRef.current = 'disconnected';
       setVoiceState('disconnected');
     },
     [stopLiveAudioResourcesOnly, stopLocalWakeStandby]
@@ -236,6 +309,14 @@ export function useLiveVoiceSession({
 
   useEffect(() => {
     return () => {
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (webLockReleaseRef.current) {
+        webLockReleaseRef.current();
+        webLockReleaseRef.current = null;
+      }
       stopLocalWakeStandby();
       stopLiveAudioResourcesOnly();
     };
@@ -243,13 +324,19 @@ export function useLiveVoiceSession({
 
   const schedulePcmPlayback = useCallback((base64Pcm: string) => {
     if (isHoldPausedRef.current) return;
+    if (Date.now() < bargeInIgnoreAudioUntilRef.current) return;
     const ctx = outputAudioCtxRef.current;
     if (!ctx) return;
+
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
 
     const floatSamples = pcm16Base64ToFloat32(base64Pcm);
     if (floatSamples.length === 0) return;
 
     outputLevelRef.current = Math.max(outputLevelRef.current * 0.4, computeRmsLevel(floatSamples));
+    voiceStateRef.current = 'speaking';
     setVoiceState('speaking');
 
     const buffer = ctx.createBuffer(1, floatSamples.length, 24000);
@@ -270,42 +357,83 @@ export function useLiveVoiceSession({
       if (activeSourcesRef.current.size === 0) {
         outputLevelRef.current = 0;
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          setVoiceState(isHoldPausedRef.current ? 'paused' : 'listening');
+          const nextState = isHoldPausedRef.current ? 'paused' : 'listening';
+          voiceStateRef.current = nextState;
+          setVoiceState(nextState);
         }
       }
     };
-  }, []);
+  }, [wsRef]);
 
   const toggleHoldPause = useCallback(() => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     if (isHoldPausedRef.current) {
       isHoldPausedRef.current = false;
       setIsHoldPaused(false);
+      voiceStateRef.current = 'listening';
       setVoiceState('listening');
       wsRef.current.send(JSON.stringify({ type: 'hold_resume' }));
     } else {
       isHoldPausedRef.current = true;
       setIsHoldPaused(true);
       stopPlaybackQueue();
+      voiceStateRef.current = 'paused';
       setVoiceState('paused');
       wsRef.current.send(JSON.stringify({ type: 'hold_pause' }));
     }
-  }, [stopPlaybackQueue]);
+  }, [stopPlaybackQueue, wsRef]);
 
   const startLiveVoice = useCallback(
-    async (initialWakeTrailingText?: string) => {
-      if (wsRef.current || voiceStateRef.current === 'connecting') {
+    async (initialWakeTrailingText?: string, isAutoReconnect = false) => {
+      if (wsRef.current || startInFlightRef.current) {
         return;
       }
 
+      startInFlightRef.current = true;
       manualVoiceStopRef.current = false;
+      intentionalStopReasonRef.current = null;
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       stopLocalWakeStandby();
       setNeedsMicGesture(false);
-      setUiNotice(null);
-      setLiveInputSubtitle('');
-      setLiveOutputSubtitle('');
+      if (!isAutoReconnect) {
+        setUiNotice(null);
+        setLiveInputSubtitle('');
+        setLiveOutputSubtitle('');
+      }
+      voiceStateRef.current = 'connecting';
       setVoiceState('connecting');
       lastLiveActivityRef.current = Date.now();
+
+      const scheduleBackgroundReconnect = () => {
+        if (manualVoiceStopRef.current || intentionalStopReasonRef.current !== null) {
+          stopLiveAudioResourcesOnly();
+          voiceStateRef.current = 'disconnected';
+          setVoiceState('disconnected');
+          return;
+        }
+        const attempt = Math.min(reconnectAttemptsRef.current, 4);
+        const backoffMs = Math.min(2000, Math.round(500 * Math.pow(1.45, attempt)));
+        reconnectAttemptsRef.current += 1;
+        nextReconnectAllowedAtRef.current = Date.now() + backoffMs;
+
+        stopLiveAudioResourcesOnly();
+        voiceStateRef.current = 'connecting';
+        setVoiceState('connecting');
+
+        if (!navigator.onLine) {
+          return;
+        }
+        if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (!manualVoiceStopRef.current && intentionalStopReasonRef.current === null && !wsRef.current) {
+            void startLiveVoice(undefined, true);
+          }
+        }, backoffMs);
+      };
 
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -371,26 +499,39 @@ export function useLiveVoiceSession({
         };
 
         ws.onopen = () => {
-          const recentDialogue = messages
-            .filter((m) => m.id !== 'msg_welcome' && typeof m.text === 'string' && m.text.trim().length > 0)
-            .slice(-15)
-            .map((m) => ({ role: m.role, text: m.text }));
-          const pendingEvolutionsList = evolutionProposals
-            .filter((e) => e.status === 'pending')
-            .map((e) => ({
-              id: e.id,
-              title: e.title,
-              sector: e.sector,
-              category: e.category,
-              repoFullName: e.repoFullName,
-              whatItDoes: e.whatItDoes,
-              howItImprovesJarvis: e.howItImprovesJarvis,
-              ramEstimateMb: e.ramEstimateMb,
-              compatibility8Gb: e.compatibility8Gb,
-              realRisks: e.realRisks,
-              installMethod: e.installMethod,
-              status: e.status,
-            }));
+          const ctx = latestContextRef.current as Record<string, unknown>;
+          const ctxDialogue = Array.isArray(ctx.recentDialogue)
+            ? (ctx.recentDialogue as Array<{ role: 'user' | 'model'; text: string }>)
+            : null;
+          const recentDialogue =
+            ctxDialogue && ctxDialogue.length > 0
+              ? ctxDialogue.slice(-15)
+              : messages
+                  .filter((m) => m.id !== 'msg_welcome' && typeof m.text === 'string' && m.text.trim().length > 0)
+                  .slice(-15)
+                  .map((m) => ({ role: m.role, text: m.text }));
+          const ctxPendingEvos = Array.isArray(ctx.pendingEvolutionsList)
+            ? (ctx.pendingEvolutionsList as Array<Record<string, unknown>>)
+            : null;
+          const pendingEvolutionsList =
+            ctxPendingEvos !== null
+              ? ctxPendingEvos
+              : evolutionProposals
+                  .filter((e) => e.status === 'pending')
+                  .map((e) => ({
+                    id: e.id,
+                    title: e.title,
+                    sector: e.sector,
+                    category: e.category,
+                    repoFullName: e.repoFullName,
+                    whatItDoes: e.whatItDoes,
+                    howItImprovesJarvis: e.howItImprovesJarvis,
+                    ramEstimateMb: e.ramEstimateMb,
+                    compatibility8Gb: e.compatibility8Gb,
+                    realRisks: e.realRisks,
+                    installMethod: e.installMethod,
+                    status: e.status,
+                  }));
           ws.send(
             JSON.stringify({
               type: 'init',
@@ -441,8 +582,13 @@ export function useLiveVoiceSession({
           };
 
           if (msg.type === 'ready') {
+            reconnectAttemptsRef.current = 0;
+            nextReconnectAllowedAtRef.current = 0;
+            bargeInFramesRef.current = 0;
+            bargeInIgnoreAudioUntilRef.current = 0;
             lastLiveActivityRef.current = Date.now();
             lastActivityAtRef.current = Date.now();
+            voiceStateRef.current = 'listening';
             setVoiceState('listening');
             micCaptureRef.current = await createMicCapture(inputCtx, stream, (channel) => {
               if (ws.readyState !== WebSocket.OPEN) return;
@@ -452,12 +598,33 @@ export function useLiveVoiceSession({
                 lastLiveActivityRef.current = Date.now();
                 lastActivityAtRef.current = Date.now();
               }
+
+              // Barge-In em tempo real (<100ms): se o operador começar a falar enquanto o Jarvis fala,
+              // interrompe a fila de áudio local imediatamente antes mesmo da resposta de interrupção do servidor.
+              if (
+                !isHoldPausedRef.current &&
+                (voiceStateRef.current === 'speaking' || activeSourcesRef.current.size > 0)
+              ) {
+                if (rms >= 0.30) {
+                  triggerLocalBargeIn();
+                } else if (rms >= 0.20) {
+                  bargeInFramesRef.current += 1;
+                  if (bargeInFramesRef.current >= 2) {
+                    triggerLocalBargeIn();
+                  }
+                } else if (rms < 0.14) {
+                  bargeInFramesRef.current = 0;
+                }
+              } else {
+                bargeInFramesRef.current = 0;
+              }
+
               const base64 = float32ToPcm16Base64(channel);
               ws.send(JSON.stringify({ type: 'audio', audio: base64 }));
             });
             if (initialWakeTrailingText && initialWakeTrailingText.trim().length > 1) {
               ws.send(JSON.stringify({ type: 'text', text: initialWakeTrailingText.trim() }));
-            } else {
+            } else if (!isAutoReconnect) {
               const pendingEvos = evolutionProposals.filter((e) => e.status === 'pending');
               const unannounced = pendingEvos.filter((e) => !announcedEvolutionIdsRef.current.has(e.id));
               if (unannounced.length > 0) {
@@ -481,8 +648,10 @@ export function useLiveVoiceSession({
             lastLiveActivityRef.current = Date.now();
             if (paused) {
               stopPlaybackQueue();
+              voiceStateRef.current = 'paused';
               setVoiceState('paused');
             } else {
+              voiceStateRef.current = 'listening';
               setVoiceState('listening');
             }
             return;
@@ -496,8 +665,12 @@ export function useLiveVoiceSession({
 
           if (msg.type === 'interrupted') {
             lastLiveActivityRef.current = Date.now();
+            bargeInIgnoreAudioUntilRef.current = 0;
+            bargeInFramesRef.current = 0;
             stopPlaybackQueue();
-            setVoiceState(isHoldPausedRef.current ? 'paused' : 'listening');
+            const nextState = isHoldPausedRef.current ? 'paused' : 'listening';
+            voiceStateRef.current = nextState;
+            setVoiceState(nextState);
             return;
           }
 
@@ -509,6 +682,7 @@ export function useLiveVoiceSession({
           if (msg.type === 'input_transcript' && msg.text) {
             lastLiveActivityRef.current = Date.now();
             lastActivityAtRef.current = Date.now();
+            bargeInIgnoreAudioUntilRef.current = 0;
             pendingUserTranscript += msg.text;
             setLiveInputSubtitle(pendingUserTranscript);
             if (/(fecha\s+os\s+olhos|fechar\s+os\s+olhos|parar\s+monitor)/i.test(pendingUserTranscript)) {
@@ -517,7 +691,7 @@ export function useLiveVoiceSession({
             if (/\bmodo\s+espera\b|\bpode\s+descansar\b/i.test(pendingUserTranscript)) {
               setTimeout(() => {
                 if (voiceListenPolicyRef.current === 'wake_standby') {
-                  stopLiveVoice(false);
+                  stopLiveVoice(false, 'idle_standby');
                 }
               }, 1200);
             }
@@ -534,11 +708,17 @@ export function useLiveVoiceSession({
           if (msg.type === 'status') {
             lastLiveActivityRef.current = Date.now();
             if (msg.status === 'thinking') {
-              if (!isHoldPausedRef.current) setVoiceState('thinking');
+              bargeInIgnoreAudioUntilRef.current = 0;
+              if (!isHoldPausedRef.current) {
+                voiceStateRef.current = 'thinking';
+                setVoiceState('thinking');
+              }
             } else if (msg.status === 'idle') {
               flushTranscripts();
               if (activeSourcesRef.current.size === 0) {
-                setVoiceState(isHoldPausedRef.current ? 'paused' : 'listening');
+                const nextState = isHoldPausedRef.current ? 'paused' : 'listening';
+                voiceStateRef.current = nextState;
+                setVoiceState(nextState);
               }
             }
             return;
@@ -721,41 +901,38 @@ export function useLiveVoiceSession({
           if (msg.type === 'error') {
             const errText = msg.error || 'Erro na chamada de voz ao vivo.';
             const isConfigError = /não configurada|indisponível: defina GEMINI_API_KEY|API_KEY/i.test(errText);
-            setUiNotice(errText);
-            stopLiveVoice(isConfigError);
+            if (isConfigError) {
+              setUiNotice(errText);
+              stopLiveVoice(true, 'config_error');
+            } else {
+              scheduleBackgroundReconnect();
+            }
             return;
           }
 
           if (msg.type === 'closed') {
             flushTranscripts();
-            stopLiveVoice(false);
+            if (!manualVoiceStopRef.current && intentionalStopReasonRef.current === null) {
+              scheduleBackgroundReconnect();
+            } else {
+              stopLiveVoice(false, intentionalStopReasonRef.current || 'idle_standby');
+            }
           }
         };
 
         ws.onerror = () => {
-          setUiNotice('Conexão de áudio ao vivo interrompida — tentando rearmar escuta local.');
-          stopLiveVoice(false);
+          // Deixa o evento onclose gerenciar a reconexão automática em segundo plano sem cortar para o estado parado
         };
 
         ws.onclose = () => {
           flushTranscripts();
           if (wsRef.current === ws) {
-            const shouldAttemptReconnect =
-              !manualVoiceStopRef.current &&
-              voiceListenPolicyRef.current === 'always_connected' &&
-              navigator.onLine;
-            stopLiveAudioResourcesOnly();
-            setVoiceState('disconnected');
-            if (shouldAttemptReconnect) {
-              setTimeout(() => {
-                if (
-                  !manualVoiceStopRef.current &&
-                  voiceListenPolicyRef.current === 'always_connected' &&
-                  voiceStateRef.current === 'disconnected'
-                ) {
-                  void startLiveVoice();
-                }
-              }, 2200);
+            if (!manualVoiceStopRef.current && intentionalStopReasonRef.current === null) {
+              scheduleBackgroundReconnect();
+            } else {
+              stopLiveAudioResourcesOnly();
+              voiceStateRef.current = 'disconnected';
+              setVoiceState('disconnected');
             }
           }
         };
@@ -763,14 +940,21 @@ export function useLiveVoiceSession({
         const name = err instanceof Error ? err.name : '';
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
           setNeedsMicGesture(true);
+          stopLiveVoice(false, 'config_error');
         } else {
           const msg =
             err instanceof Error
               ? err.message
               : 'Permita o uso do microfone no navegador para iniciar a conversa ao vivo.';
-          setUiNotice(msg);
+          if (isAutoReconnect && !manualVoiceStopRef.current && intentionalStopReasonRef.current === null) {
+            scheduleBackgroundReconnect();
+          } else {
+            setUiNotice(msg);
+            stopLiveVoice(false, 'config_error');
+          }
         }
-        stopLiveVoice(false);
+      } finally {
+        startInFlightRef.current = false;
       }
     },
     [
@@ -802,6 +986,8 @@ export function useLiveVoiceSession({
       stopLiveVoice,
       stopLocalWakeStandby,
       stopPlaybackQueue,
+      triggerLocalBargeIn,
+      wsRef,
     ]
   );
 
@@ -938,6 +1124,22 @@ export function useLiveVoiceSession({
     if (manualVoiceStopRef.current) return;
     if (voiceState === 'disconnected') {
       if (voiceListenPolicy === 'always_connected') {
+        const waitMs = nextReconnectAllowedAtRef.current - Date.now();
+        if (waitMs > 50) {
+          if (!reconnectTimerRef.current) {
+            reconnectTimerRef.current = setTimeout(() => {
+              reconnectTimerRef.current = null;
+              if (
+                !manualVoiceStopRef.current &&
+                voiceListenPolicyRef.current === 'always_connected' &&
+                voiceStateRef.current === 'disconnected'
+              ) {
+                void startLiveVoice();
+              }
+            }, waitMs);
+          }
+          return;
+        }
         void startLiveVoice();
       } else {
         void armLocalWakeStandby();
@@ -945,23 +1147,45 @@ export function useLiveVoiceSession({
     }
   }, [voiceListenPolicy, voiceState, armLocalWakeStandby, startLiveVoice, stopLocalWakeStandby]);
 
-  // Re-arma escuta continua ou live voice ao voltar para a aba visivel (se nao foi parado manualmente)
+  // Re-arma escuta continua ou recupera sessao ao voltar para a aba ou recuperar internet (nunca encerra em segundo plano)
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    const onVis = () => {
-      if (document.visibilityState !== 'visible') return;
+    const tryRearmVoice = () => {
+      if (inputAudioCtxRef.current && inputAudioCtxRef.current.state === 'suspended') {
+        void inputAudioCtxRef.current.resume().catch(() => {});
+      }
+      if (outputAudioCtxRef.current && outputAudioCtxRef.current.state === 'suspended') {
+        void outputAudioCtxRef.current.resume().catch(() => {});
+      }
       if (manualVoiceStopRef.current || voiceListenPolicyRef.current === 'manual') return;
+      if (
+        voiceStateRef.current === 'connecting' &&
+        intentionalStopReasonRef.current === null &&
+        !wsRef.current &&
+        !startInFlightRef.current &&
+        navigator.onLine
+      ) {
+        void startLiveVoice(undefined, true);
+        return;
+      }
+      if (document.visibilityState !== 'visible') return;
       if (voiceStateRef.current === 'disconnected') {
         if (voiceListenPolicyRef.current === 'always_connected') {
-          void startLiveVoice();
+          if (Date.now() >= nextReconnectAllowedAtRef.current) {
+            void startLiveVoice();
+          }
         } else if (voiceListenPolicyRef.current === 'wake_standby') {
           void armLocalWakeStandby();
         }
       }
     };
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, [armLocalWakeStandby, startLiveVoice]);
+    document.addEventListener('visibilitychange', tryRearmVoice);
+    window.addEventListener('online', tryRearmVoice);
+    return () => {
+      document.removeEventListener('visibilitychange', tryRearmVoice);
+      window.removeEventListener('online', tryRearmVoice);
+    };
+  }, [armLocalWakeStandby, startLiveVoice, wsRef]);
 
   // Retorna suavemente para escuta local "Jarvis" apos 75s de silencio na chamada ao vivo
   useEffect(() => {
@@ -973,7 +1197,7 @@ export function useLiveVoiceSession({
         voiceStateRef.current === 'listening' &&
         Date.now() - lastLiveActivityRef.current > 75_000
       ) {
-        stopLiveVoice(false);
+        stopLiveVoice(false, 'idle_standby');
       }
     }, 5000);
     return () => clearInterval(timer);

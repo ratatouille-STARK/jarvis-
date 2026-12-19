@@ -184,10 +184,14 @@ async function applyEnterFullscreen() {
     fsBtn.click();
     await new Promise((r) => setTimeout(r, 180));
   }
+  if (!isAlreadyFs() && player && typeof player.requestFullscreen === 'function') {
+    await player.requestFullscreen().catch(() => {});
+    await new Promise((r) => setTimeout(r, 150));
+  }
   if (!isAlreadyFs()) {
-    const fsTarget = player || video;
-    if (fsTarget && typeof fsTarget.requestFullscreen === 'function') {
-      await fsTarget.requestFullscreen().catch(() => {});
+    const vidEl = document.querySelector('video') || video;
+    if (vidEl && typeof vidEl.requestFullscreen === 'function') {
+      await vidEl.requestFullscreen().catch(() => {});
       await new Promise((r) => setTimeout(r, 150));
     }
   }
@@ -285,12 +289,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.command === 'toggle_fullscreen') {
     const player = document.getElementById('movie_player');
-    const isFs = Boolean(document.fullscreenElement || (player && player.classList.contains('ytp-fullscreen')));
-    if (isFs) {
-      const fsBtn = document.querySelector('.ytp-fullscreen-button');
-      if (fsBtn instanceof HTMLElement) fsBtn.click();
-      else if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-      sendResponse({ ok: true, message: 'Tela cheia alternada.' });
+    const isAlreadyFs = () =>
+      Boolean(document.fullscreenElement || (player && player.classList.contains('ytp-fullscreen')));
+    if (isAlreadyFs()) {
+      void (async () => {
+        const fsBtn = document.querySelector('.ytp-fullscreen-button');
+        if (fsBtn instanceof HTMLElement) {
+          fsBtn.click();
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        if (isAlreadyFs() && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+          await document.exitFullscreen().catch(() => {});
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        const exited = !isAlreadyFs();
+        sendResponse({
+          ok: exited,
+          message: exited ? 'Saiu da tela cheia.' : 'Não foi possível sair da tela cheia.',
+        });
+      })();
       return true;
     }
     void applyEnterFullscreen().then((res) => sendResponse(res));

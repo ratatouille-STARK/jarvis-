@@ -21,6 +21,20 @@ export interface LocalDadosSyncPayload {
   evolutionProposals?: unknown[];
 }
 
+export interface AutoCerebroBackupSnapshot {
+  schemaVersion?: string;
+  exportedAt?: string;
+  settings?: Record<string, unknown>;
+  permissionPolicy?: Record<string, unknown>;
+  memories?: unknown[];
+  episodes?: unknown[];
+  skills?: unknown[];
+  workspaces?: unknown[];
+  mcpServers?: unknown[];
+  evolutionProposals?: unknown[];
+  chatThreads?: unknown[];
+}
+
 interface AgentJsonResponse {
   ok: boolean;
   status: number;
@@ -719,6 +733,71 @@ export async function loadDadosFromLocalAgent(
         ? (res.data.data as LocalDadosSyncPayload)
         : {},
     loadedKeys: Array.isArray(res.data.loadedKeys) ? res.data.loadedKeys.map(String) : [],
+  };
+}
+
+export async function saveAutoBackupToLocalAgent(
+  agentUrl: string,
+  token: string,
+  snapshot: AutoCerebroBackupSnapshot
+): Promise<{ ok: boolean; updatedAt?: string; file?: string; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Sem token' };
+  const cleanUrl = agentUrl.replace(/\/+$/, '');
+  const res = await agentFetchJson(`${cleanUrl}/dados/backup-auto`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token.trim()}`,
+    },
+    body: JSON.stringify({ snapshot }),
+    timeoutMs: 4500,
+  });
+  if (!res.ok || !res.data.ok) {
+    return {
+      ok: false,
+      error: res.data.error ? String(res.data.error) : res.networkError || `HTTP ${res.status}`,
+    };
+  }
+  return {
+    ok: true,
+    updatedAt: typeof res.data.updatedAt === 'string' ? res.data.updatedAt : undefined,
+    file: typeof res.data.file === 'string' ? res.data.file : 'dados/jarvis-cerebro-auto.json',
+  };
+}
+
+export async function loadAutoBackupFromLocalAgent(
+  agentUrl: string,
+  token: string
+): Promise<{
+  ok: boolean;
+  exists?: boolean;
+  updatedAt?: string;
+  snapshot?: AutoCerebroBackupSnapshot | null;
+  error?: string;
+}> {
+  if (!token.trim()) return { ok: false, error: 'Sem token' };
+  const cleanUrl = agentUrl.replace(/\/+$/, '');
+  const res = await agentFetchJson(`${cleanUrl}/dados/backup-auto`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token.trim()}`,
+    },
+    timeoutMs: 4500,
+  });
+  if (!res.ok || !res.data.ok) {
+    return {
+      ok: false,
+      error: res.data.error ? String(res.data.error) : res.networkError || `HTTP ${res.status}`,
+    };
+  }
+  return {
+    ok: true,
+    exists: Boolean(res.data.exists),
+    updatedAt: typeof res.data.updatedAt === 'string' ? res.data.updatedAt : undefined,
+    snapshot:
+      res.data.snapshot && typeof res.data.snapshot === 'object'
+        ? (res.data.snapshot as AutoCerebroBackupSnapshot)
+        : null,
   };
 }
 

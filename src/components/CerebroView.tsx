@@ -92,7 +92,7 @@ interface CerebroViewProps {
     aliases?: string;
     sourceUrl?: string;
     workspaceId?: string;
-  }) => Promise<void>;
+  }) => Promise<CerebroMemory | void>;
   onDeleteMemory: (id: string) => Promise<void>;
   onDeleteEpisode: (id: string) => Promise<void>;
   onDeleteSkill: (id: string) => Promise<void>;

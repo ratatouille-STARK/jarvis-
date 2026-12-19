@@ -23,6 +23,7 @@ const STRICT_PORT = process.env.JARVIS_STRICT_PORT === '1';
 const TOKEN_FILE = path.join(__dirname, '.jarvis-token');
 const ACTIVE_PORT_FILE = path.join(__dirname, '.jarvis-active-port');
 const DADOS_DIR = path.join(__dirname, 'dados');
+const AUTO_BACKUP_FILE = path.join(DADOS_DIR, 'jarvis-cerebro-auto.json');
 const DADOS_ALLOWED_KEYS = [
   'memories',
   'skills',
@@ -1330,15 +1331,10 @@ async function handleExecute(toolName, args) {
       const url = args.resolvedUrl || args.queryOrUrl;
       const opened = await openUrlInBrowser(url);
       const wantFullscreen = Boolean(args.fullscreen) && /youtube\\.com\\/watch|youtu\\.be/i.test(opened);
-      if (wantFullscreen && process.platform === 'win32') {
+      if (wantFullscreen) {
         setTimeout(() => {
-          const ps = \`
-Start-Sleep -Milliseconds 2600
-Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.SendKeys]::SendWait('f')
-\`;
-          runPowerShellEncoded(ps).catch(() => {});
-        }, 50);
+          void dispatchChromeCommand('enter_fullscreen').catch(() => {});
+        }, 2500);
       }
       return {
         message: wantFullscreen
@@ -1847,6 +1843,66 @@ async function loadDadosFiles() {
   return { data, loadedKeys, dadosDir: DADOS_DIR };
 }
 
+async function saveAutoBackupSnapshot(payload) {
+  await fs.mkdir(DADOS_DIR, { recursive: true });
+  const src =
+    payload && typeof payload === 'object' && payload.snapshot && typeof payload.snapshot === 'object'
+      ? payload.snapshot
+      : payload;
+  if (!src || typeof src !== 'object' || Array.isArray(src)) {
+    throw new Error('Snapshot de auto-backup invalido.');
+  }
+  const baseResolved = path.resolve(DADOS_DIR);
+  const resolved = path.resolve(AUTO_BACKUP_FILE);
+  if (!resolved.startsWith(baseResolved + path.sep)) {
+    throw new Error('Caminho de auto-backup fora da pasta dados/ bloqueado.');
+  }
+  const nowIso = new Date().toISOString();
+  const normalizedSnapshot = {
+    ...src,
+    schemaVersion: '6.0.0',
+    exportedAt: typeof src.exportedAt === 'string' && src.exportedAt ? src.exportedAt : nowIso,
+  };
+  const envelope = {
+    schemaVersion: '6.0.0',
+    updatedAt: nowIso,
+    snapshot: normalizedSnapshot,
+  };
+  await fs.writeFile(resolved, JSON.stringify(envelope, null, 2), 'utf8');
+  return {
+    updatedAt: nowIso,
+    file: 'dados/jarvis-cerebro-auto.json',
+  };
+}
+
+async function loadAutoBackupSnapshot() {
+  await fs.mkdir(DADOS_DIR, { recursive: true });
+  const resolved = path.resolve(AUTO_BACKUP_FILE);
+  try {
+    const raw = await fs.readFile(resolved, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const snapshot =
+        parsed.snapshot && typeof parsed.snapshot === 'object' && !Array.isArray(parsed.snapshot)
+          ? parsed.snapshot
+          : parsed;
+      return {
+        exists: true,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
+        file: 'dados/jarvis-cerebro-auto.json',
+        snapshot,
+      };
+    }
+  } catch {
+    // Arquivo ainda nao criado
+  }
+  return {
+    exists: false,
+    file: 'dados/jarvis-cerebro-auto.json',
+    snapshot: null,
+  };
+}
+
 function tryListenOnPort(server, port) {
   return new Promise((resolve, reject) => {
     const onError = (err) => {
@@ -2052,6 +2108,31 @@ async function main() {
     if (req.method === 'GET' && urlObj.pathname === '/dados/load') {
       try {
         const result = await loadDadosFiles();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...result }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && urlObj.pathname === '/dados/backup-auto') {
+      try {
+        const parsed = await readJsonBody(req);
+        const result = await saveAutoBackupSnapshot(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...result }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && urlObj.pathname === '/dados/backup-auto') {
+      try {
+        const result = await loadAutoBackupSnapshot();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, ...result }));
       } catch (err) {
