@@ -68,6 +68,28 @@ import {
   verifyCallerFirebaseUid,
 } from './src/server/cloudSchedulerWorker.ts';
 import { searchBestProductDeals } from './src/server/shoppingEngine.ts';
+import {
+  listResearchEvidenceLogs,
+  runCapabilityDiagnostics,
+  runDeepResearch,
+} from './src/server/deepResearchEngine.ts';
+import {
+  evidenceEngine,
+  startEvidenceIntegrityTimer,
+} from './src/server/evidenceEngine.ts';
+import {
+  getOpenPendingItems,
+  getUniversalResearchReport,
+  listUniversalResearchReports,
+  probeAllResearchAdapters,
+  resumeUniversalResearch,
+  runUniversalResearch,
+} from './src/server/universalResearch.ts';
+import type {
+  EvidenceBackupBundle,
+  EvidenceEventStatus,
+  ResearchAdapterId,
+} from './src/types/jarvisV3.ts';
 import { CHAT_TOOLS } from './src/server/jarvisTools.ts';
 import {
   type ActiveMcpSummary,
@@ -307,6 +329,361 @@ app.post('/api/jarvis/evolution/scan', async (req, res) => {
       ok: false,
       error: err instanceof Error ? err.message : 'Erro na varredura de auto-evolução.',
     });
+  }
+});
+
+app.post('/api/jarvis/research/deep', async (req, res) => {
+  try {
+    const body = (req.body || {}) as {
+      objective?: string;
+      includeWeb?: boolean;
+      includeHuggingFace?: boolean;
+      includeNpm?: boolean;
+      maxReadmeInspect?: number;
+    };
+    const objective = String(body.objective || '').trim();
+    if (!objective) {
+      res.status(400).json({ ok: false, error: 'Informe o objetivo da pesquisa em "objective".' });
+      return;
+    }
+    const record = await runDeepResearch({
+      objective,
+      includeWeb: body.includeWeb,
+      includeHuggingFace: body.includeHuggingFace,
+      includeNpm: body.includeNpm,
+      maxReadmeInspect: body.maxReadmeInspect,
+    });
+    res.json({ ok: true, record });
+  } catch (err: unknown) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha na pesquisa profunda.',
+    });
+  }
+});
+
+app.get('/api/jarvis/research/capabilities', async (_req, res) => {
+  try {
+    const report = await runCapabilityDiagnostics();
+    res.json({ ok: true, report });
+  } catch (err: unknown) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha no diagnóstico de capacidades.',
+    });
+  }
+});
+
+app.get('/api/jarvis/research/logs', (req, res) => {
+  const limitRaw = Number(req.query.limit || 20);
+  const logs = listResearchEvidenceLogs(Number.isFinite(limitRaw) ? limitRaw : 20);
+  res.json({ ok: true, count: logs.length, logs });
+});
+
+// ---------- Evidence Engine V3.0 (Ed25519 + SHA-256 encadeado + append-only) ----------
+
+async function resolveEvidenceCallerOwner(req: express.Request): Promise<{
+  ownerId: string;
+  authenticated: boolean;
+}> {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const uid = await verifyCallerFirebaseUid(authHeader);
+    if (uid) return { ownerId: uid, authenticated: true };
+    return { ownerId: '', authenticated: false };
+  }
+  return { ownerId: '__local_operator__', authenticated: false };
+}
+
+app.get('/api/jarvis/v3/evidence/keys', (_req, res) => {
+  const ring = evidenceEngine.getPublicKeyring();
+  const keyInfo = evidenceEngine.getKeyLocationInfo();
+  res.json({
+    ok: true,
+    ...ring,
+    keyFileExists: keyInfo.keyFileExists,
+    serverDiskReady: evidenceEngine.isDiskMirrorReady(),
+  });
+});
+
+app.get('/api/jarvis/v3/evidence/events', async (req, res) => {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const caller = await resolveEvidenceCallerOwner(req);
+  if (authHeader && !caller.ownerId) {
+    res.status(401).json({ ok: false, error: 'Token de autenticação inválido ou expirado.' });
+    return;
+  }
+  const taskId = typeof req.query.taskId === 'string' && req.query.taskId.trim() ? req.query.taskId.trim() : undefined;
+  const limitRaw = Number(req.query.limit || 100);
+  const events = evidenceEngine.listEvents({
+    ownerId: caller.ownerId,
+    taskId,
+    limit: Number.isFinite(limitRaw) ? limitRaw : 100,
+  });
+  const tamperAttempts = evidenceEngine.listTamperAttempts({ ownerId: caller.ownerId, limit: 20 });
+  res.json({
+    ok: true,
+    ownerId: caller.ownerId,
+    authenticated: caller.authenticated,
+    serverDiskReady: evidenceEngine.isDiskMirrorReady(),
+    count: events.length,
+    tamperAttemptsCount: tamperAttempts.length,
+    events,
+  });
+});
+
+app.post('/api/jarvis/v3/evidence/events', async (req, res) => {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const caller = await resolveEvidenceCallerOwner(req);
+  if (authHeader && !caller.ownerId) {
+    res.status(401).json({ ok: false, error: 'Token de autenticação inválido ou expirado.' });
+    return;
+  }
+  try {
+    const body = (req.body || {}) as {
+      id?: string;
+      ownerId?: string;
+      taskId?: string;
+      idempotencyKey?: string;
+      source?: 'backend' | 'tool' | 'research' | 'diagnostics' | 'auditor' | 'security';
+      toolName?: string;
+      operation?: string;
+      params?: Record<string, unknown>;
+      status?: EvidenceEventStatus;
+      resultSummary?: string;
+      externalRefs?: string[];
+      errorMessage?: string;
+      durationMs?: number;
+    };
+
+    // Bloqueia tentativa explícita de falsificar ownerId diferente do chamador autenticado
+    if (body.ownerId && String(body.ownerId).trim() !== caller.ownerId) {
+      const rec = evidenceEngine.recordTamperAttempt({
+        ownerId: caller.ownerId || '__unknown__',
+        targetEventId: body.id || 'new_event',
+        attemptType: 'owner_spoof_attempt',
+        reason: 'Tentativa bloqueada de gravar evento com ownerId diferente do usuário autenticado.',
+        details: `caller=${caller.ownerId}, requestedOwner=${String(body.ownerId).slice(0, 64)}`,
+      });
+      res.status(403).json({
+        ok: false,
+        error: 'Isolamento violado: ownerId não corresponde ao chamador.',
+        tamperRecord: rec,
+      });
+      return;
+    }
+
+    const allowedSources = new Set(['backend', 'tool', 'research', 'diagnostics', 'auditor', 'security']);
+    const allowedStatuses = new Set<EvidenceEventStatus>([
+      'SUCCESS',
+      'ERROR',
+      'PARTIAL',
+      'AUTH_REQUIRED',
+      'PERMISSION_DENIED',
+      'BLOCKED',
+      'TAMPER_ATTEMPT',
+    ]);
+    const source = body.source && allowedSources.has(body.source) ? body.source : 'backend';
+    const status = body.status && allowedStatuses.has(body.status) ? body.status : 'SUCCESS';
+    const appended = evidenceEngine.appendEvent({
+      id: body.id,
+      ownerId: caller.ownerId,
+      taskId: String(body.taskId || 'task_manual'),
+      idempotencyKey: body.idempotencyKey,
+      source,
+      toolName: String(body.toolName || 'jarvis_backend'),
+      operation: String(body.operation || 'recorded_operation'),
+      params: body.params,
+      status,
+      resultSummary: String(body.resultSummary || ''),
+      externalRefs: body.externalRefs,
+      errorMessage: body.errorMessage,
+      durationMs: body.durationMs,
+    });
+    res.status(appended.duplicate ? 200 : 201).json({
+      ok: true,
+      duplicate: appended.duplicate,
+      event: appended.event,
+    });
+  } catch (err: unknown) {
+    res.status(409).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Conflito ao registrar evidência.',
+    });
+  }
+});
+
+app.put('/api/jarvis/v3/evidence/events/:id', async (req, res) => {
+  const caller = await resolveEvidenceCallerOwner(req);
+  const blocked = evidenceEngine.attemptForbiddenMutation({
+    eventId: String(req.params.id || 'unknown'),
+    ownerId: caller.ownerId || '__unknown__',
+    action: 'update',
+    reason: 'Requisição HTTP PUT bloqueada: eventos do Evidence Engine são append-only.',
+  });
+  res.status(403).json(blocked);
+});
+
+app.patch('/api/jarvis/v3/evidence/events/:id', async (req, res) => {
+  const caller = await resolveEvidenceCallerOwner(req);
+  const blocked = evidenceEngine.attemptForbiddenMutation({
+    eventId: String(req.params.id || 'unknown'),
+    ownerId: caller.ownerId || '__unknown__',
+    action: 'update',
+    reason: 'Requisição HTTP PATCH bloqueada: eventos do Evidence Engine são append-only.',
+  });
+  res.status(403).json(blocked);
+});
+
+app.delete('/api/jarvis/v3/evidence/events/:id', async (req, res) => {
+  const caller = await resolveEvidenceCallerOwner(req);
+  const blocked = evidenceEngine.attemptForbiddenMutation({
+    eventId: String(req.params.id || 'unknown'),
+    ownerId: caller.ownerId || '__unknown__',
+    action: 'delete',
+    reason: 'Requisição HTTP DELETE bloqueada: eventos originais não podem ser excluídos.',
+  });
+  res.status(403).json(blocked);
+});
+
+app.post('/api/jarvis/v3/evidence/verify', async (req, res) => {
+  const caller = await resolveEvidenceCallerOwner(req);
+  const body = (req.body || {}) as { recordTamperOnFailure?: boolean };
+  const report = evidenceEngine.verifyIntegrity({
+    recordTamperOnFailure: body.recordTamperOnFailure !== false,
+    ownerId: caller.ownerId || undefined,
+  });
+  res.json({ ok: true, report });
+});
+
+app.get('/api/jarvis/v3/evidence/tamper-attempts', async (req, res) => {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const caller = await resolveEvidenceCallerOwner(req);
+  if (authHeader && !caller.ownerId) {
+    res.status(401).json({ ok: false, error: 'Token de autenticação inválido ou expirado.' });
+    return;
+  }
+  const limitRaw = Number(req.query.limit || 50);
+  const records = evidenceEngine.listTamperAttempts({
+    ownerId: caller.ownerId,
+    limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+  });
+  res.json({ ok: true, count: records.length, records });
+});
+
+app.get('/api/jarvis/v3/evidence/export', async (req, res) => {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const caller = await resolveEvidenceCallerOwner(req);
+  if (authHeader && !caller.ownerId) {
+    res.status(401).json({ ok: false, error: 'Token de autenticação inválido ou expirado.' });
+    return;
+  }
+  const bundle = evidenceEngine.exportBackup(caller.ownerId);
+  res.json({ ok: true, bundle });
+});
+
+app.post('/api/jarvis/v3/evidence/verify-backup', (req, res) => {
+  const body = (req.body || {}) as { bundle?: EvidenceBackupBundle };
+  if (!body.bundle) {
+    res.status(400).json({ ok: false, error: 'Envie o campo "bundle" para validação.' });
+    return;
+  }
+  const result = evidenceEngine.verifyBackupBundle(body.bundle);
+  res.json(result);
+});
+
+app.post('/api/jarvis/v3/evidence/recover', (_req, res) => {
+  const recovered = evidenceEngine.recoverEventsFromDisk();
+  const report = evidenceEngine.verifyIntegrity({ recordTamperOnFailure: false });
+  res.json({ ok: true, recovered, integrity: report });
+});
+
+// ---------- Jarvis V3.0 — Fase 3: Universal Research & Open Pending Items ----------
+
+app.get('/api/jarvis/v3/pending-items', (_req, res) => {
+  const items = getOpenPendingItems();
+  res.json({ ok: true, count: items.length, items });
+});
+
+app.get('/api/jarvis/v3/research/adapters', async (_req, res) => {
+  try {
+    const result = await probeAllResearchAdapters();
+    res.json({ ok: true, ...result });
+  } catch (err: unknown) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Erro ao diagnosticar adaptadores de pesquisa.',
+    });
+  }
+});
+
+app.post('/api/jarvis/v3/research/universal', async (req, res) => {
+  try {
+    const caller = await resolveEvidenceCallerOwner(req);
+    const body = (req.body || {}) as {
+      objective?: string;
+      adapters?: ResearchAdapterId[];
+      maxPages?: number;
+      maxReadmeInspect?: number;
+      compareWithReportId?: string;
+      bypassCache?: boolean;
+      simulateAdapterFailure?: Partial<Record<ResearchAdapterId, number>>;
+    };
+    const objective = typeof body.objective === 'string' ? body.objective.trim() : '';
+    if (!objective) {
+      res.status(400).json({ ok: false, error: 'Informe o campo "objective" para iniciar a pesquisa universal.' });
+      return;
+    }
+    const report = await runUniversalResearch({
+      objective,
+      adapters: Array.isArray(body.adapters) ? body.adapters : undefined,
+      maxPages: typeof body.maxPages === 'number' ? body.maxPages : 1,
+      maxReadmeInspect: typeof body.maxReadmeInspect === 'number' ? body.maxReadmeInspect : 4,
+      compareWithReportId: typeof body.compareWithReportId === 'string' ? body.compareWithReportId : undefined,
+      bypassCache: Boolean(body.bypassCache),
+      simulateAdapterFailure:
+        body.simulateAdapterFailure && typeof body.simulateAdapterFailure === 'object'
+          ? body.simulateAdapterFailure
+          : undefined,
+      ownerId: caller.ownerId || '__system__',
+    });
+    res.json({ ok: true, report });
+  } catch (err: unknown) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Erro ao executar pesquisa universal.',
+    });
+  }
+});
+
+app.get('/api/jarvis/v3/research/reports', (req, res) => {
+  const limitRaw = Number(req.query.limit || 20);
+  const reports = listUniversalResearchReports(Number.isFinite(limitRaw) ? limitRaw : 20);
+  res.json({ ok: true, count: reports.length, reports });
+});
+
+app.get('/api/jarvis/v3/research/reports/:id', (req, res) => {
+  const report = getUniversalResearchReport(String(req.params.id || ''));
+  if (!report) {
+    res.status(404).json({ ok: false, error: 'Relatório de pesquisa universal não encontrado.' });
+    return;
+  }
+  res.json({ ok: true, report });
+});
+
+app.post('/api/jarvis/v3/research/reports/:id/resume', async (req, res) => {
+  try {
+    const caller = await resolveEvidenceCallerOwner(req);
+    const body = (req.body || {}) as { bypassCache?: boolean };
+    const result = await resumeUniversalResearch(String(req.params.id || ''), {
+      bypassCache: Boolean(body.bypassCache),
+      ownerId: caller.ownerId || '__system__',
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Erro ao retomar pesquisa.';
+    const status = msg.includes('não encontrado') ? 404 : 500;
+    res.status(status).json({ ok: false, error: msg });
   }
 });
 
@@ -803,7 +1180,10 @@ app.post('/api/jarvis/chat', async (req, res) => {
         fc.name === 'inspect_target_url' ||
         fc.name === 'analyze_hype_radar' ||
         fc.name === 'search_best_product_deal' ||
-        fc.name === 'list_pending_evolutions'
+        fc.name === 'list_pending_evolutions' ||
+        fc.name === 'run_deep_research' ||
+        fc.name === 'diagnose_capabilities' ||
+        fc.name === 'get_research_evidence_logs'
     );
     const pendingEvolutionList = Array.isArray(body.evolutionProposals)
       ? body.evolutionProposals.filter((p) => !p.status || p.status === 'pending')
@@ -811,7 +1191,51 @@ app.post('/api/jarvis/chat', async (req, res) => {
     if (inspectionCalls.length > 0) {
       for (const fc of inspectionCalls.slice(0, 3)) {
         const args = (fc.args ?? {}) as Record<string, unknown>;
-        if (fc.name === 'list_pending_evolutions') {
+        if (fc.name === 'run_deep_research' && args.objective) {
+          try {
+            const rec = await runDeepResearch({
+              objective: String(args.objective),
+              includeWeb: args.includeWeb !== false,
+              includeHuggingFace: args.includeHuggingFace !== false,
+              includeNpm: args.includeNpm !== false,
+            });
+            extraServerNotes.push(rec.reportMarkdown);
+          } catch (resErr) {
+            extraServerNotes.push(
+              `Falha real ao executar pesquisa profunda: ${resErr instanceof Error ? resErr.message : 'Erro desconhecido'}`
+            );
+          }
+        } else if (fc.name === 'diagnose_capabilities') {
+          try {
+            const diag = await runCapabilityDiagnostics();
+            extraServerNotes.push(
+              `=== DIAGNÓSTICO REAL DE CAPACIDADES (${diag.timestamp}) ===\n` +
+                diag.items
+                  .map(
+                    (it) =>
+                      `- **${it.capability}**: ${it.status}\n  Evidência: ${it.evidence}${it.limitation ? `\n  Limitação: ${it.limitation}` : ''}`
+                  )
+                  .join('\n')
+            );
+          } catch (diagErr) {
+            extraServerNotes.push(
+              `Falha no diagnóstico real de capacidades: ${diagErr instanceof Error ? diagErr.message : 'Erro'}`
+            );
+          }
+        } else if (fc.name === 'get_research_evidence_logs') {
+          const logs = listResearchEvidenceLogs(Number(args.limit) || 5);
+          extraServerNotes.push(
+            logs.length > 0
+              ? `=== REGISTROS REAIS DE PESQUISAS EXECUTADAS (${logs.length}) ===\n` +
+                  logs
+                    .map(
+                      (l) =>
+                        `- [${l.id}] ${l.timestamp} · Status: ${l.status} · Objetivo: "${l.objective}" · Plataformas: ${l.platformsConsulted.join(', ') || 'nenhuma'} · Consultas: ${l.queriesExecuted.length} · Itens únicos: ${l.relevantProjects.length}`
+                    )
+                    .join('\n')
+              : '=== REGISTROS REAIS DE PESQUISAS ===\nNenhuma pesquisa registrada na sessão atual do servidor.'
+          );
+        } else if (fc.name === 'list_pending_evolutions') {
           if (pendingEvolutionList.length === 0) {
             extraServerNotes.push(
               '=== FILA REAL DE AUTO-EVOLUÇÃO (VERIFICADA AGORA) ===\nTotal pendente: 0 propostas.'
@@ -982,7 +1406,10 @@ app.post('/api/jarvis/chat', async (req, res) => {
         fc.name !== 'inspect_target_url' &&
         fc.name !== 'analyze_hype_radar' &&
         fc.name !== 'search_best_product_deal' &&
-        fc.name !== 'list_pending_evolutions'
+        fc.name !== 'list_pending_evolutions' &&
+        fc.name !== 'run_deep_research' &&
+        fc.name !== 'diagnose_capabilities' &&
+        fc.name !== 'get_research_evidence_logs'
       ) {
         rawActions.push(
           mapToolCallToProposalWithAdvice(fc, activeMcps, body.systemTelemetry)
@@ -1147,6 +1574,20 @@ app.post('/api/jarvis/jobs/dispatch', async (req, res) => {
             deliverable: musicRes.deliverable,
             providerLabel: 'Estúdio Musical Jarvis (Pista 2)',
             crossReview: musicRes.crossReview,
+          };
+        }
+
+        if (kind === 'research_deep') {
+          updateProgress(20, 'Expandindo consultas multiplataforma (GitHub, npm, Hugging Face, Web)...');
+          const rec = await runDeepResearch({ objective: prompt });
+          updateProgress(92, 'Consolidando relatório de evidências e transparência...');
+          return {
+            replyText: rec.reportMarkdown,
+            providerLabel: 'Jarvis Deep Research Engine v2.0',
+            sources: [
+              ...rec.webSources,
+              ...rec.relevantProjects.slice(0, 8).map((p) => ({ title: `${p.name} (${p.platform})`, uri: p.url })),
+            ].slice(0, 12),
           };
         }
 
@@ -1728,6 +2169,7 @@ async function startServer() {
   }
 
   startEvolutionBackgroundTimer();
+  startEvidenceIntegrityTimer();
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Jarvis Cognitive Hub v6 listening on http://0.0.0.0:${PORT}`);
   });

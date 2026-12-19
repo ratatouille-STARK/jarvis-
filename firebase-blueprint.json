@@ -617,6 +617,53 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "sectorKey", "sectorLabel", "queries", "improvementNote", "status", "proposedBy", "createdAt", "updatedAt"]
+    },
+    "EvidenceEventV3": {
+      "title": "EvidenceEventV3",
+      "description": "Evento append-only criptograficamente assinado (Ed25519 + SHA-256 encadeado) gerado pelo Evidence Engine do backend.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schemaVersion": { "type": "string", "enum": ["3.0"] },
+        "seq": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "taskId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 160 },
+        "source": { "type": "string", "enum": ["backend", "tool", "research", "diagnostics", "auditor", "security"] },
+        "toolName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "operation": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "paramsSanitizedJson": { "type": "string", "maxLength": 4000 },
+        "startedAt": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "completedAt": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "durationMs": { "type": "integer", "minimum": 0, "maximum": 86400000 },
+        "status": { "type": "string", "enum": ["SUCCESS", "ERROR", "PARTIAL", "AUTH_REQUIRED", "PERMISSION_DENIED", "BLOCKED", "TAMPER_ATTEMPT"] },
+        "resultSummary": { "type": "string", "maxLength": 1200 },
+        "externalRefs": { "type": "array" },
+        "errorMessage": { "type": "string", "maxLength": 600 },
+        "prevHash": { "type": "string", "minLength": 7, "maxLength": 128 },
+        "eventHash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "keyId": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "signature": { "type": "string", "minLength": 20, "maxLength": 256 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "schemaVersion", "seq", "taskId", "source", "toolName", "operation", "startedAt", "completedAt", "durationMs", "status", "resultSummary", "prevHash", "eventHash", "keyId", "signature", "createdAt"]
+    },
+    "EvidenceTamperLogV3": {
+      "title": "EvidenceTamperLogV3",
+      "description": "Registro imutável de tentativas de adulteração, edição proibida ou divergência criptográfica detectadas.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schemaVersion": { "type": "string", "enum": ["3.0"] },
+        "timestamp": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "targetEventId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "attemptType": { "type": "string", "enum": ["forbidden_update", "forbidden_delete", "duplicate_payload_mismatch", "hash_chain_break", "invalid_signature", "owner_spoof_attempt", "unknown_key"] },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "detailsSanitized": { "type": "string", "maxLength": 800 },
+        "keyId": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "signature": { "type": "string", "minLength": 20, "maxLength": 256 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "schemaVersion", "timestamp", "targetEventId", "attemptType", "reason", "keyId", "signature", "createdAt"]
     }
   },
   "firestore": {
@@ -671,6 +718,14 @@
     "/users/{userId}/evolutionSectors/{sectorId}": {
       "schema": { "$ref": "#/entities/CustomEvolutionSector" },
       "description": "Setores de pesquisa evolutiva propostos e aprovados para o Radar."
+    },
+    "/users/{userId}/v3EvidenceEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/EvidenceEventV3" },
+      "description": "Trilha append-only imutável de evidências assinadas (Ed25519 + SHA-256 encadeado)."
+    },
+    "/users/{userId}/v3EvidenceTamperLogs/{logId}": {
+      "schema": { "$ref": "#/entities/EvidenceTamperLogV3" },
+      "description": "Registro append-only imutável de tentativas de adulteração detectadas."
     }
   }
 }

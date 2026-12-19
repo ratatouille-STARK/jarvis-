@@ -27,6 +27,11 @@ import type {
 import { generateMusicCompositionDeliverable, inspectTargetUrlDeep } from './studioEngine.ts';
 import { dispatchBackgroundJob, subscribeBackgroundJob } from './backgroundJobs.ts';
 import { searchBestProductDeals } from './shoppingEngine.ts';
+import {
+  listResearchEvidenceLogs,
+  runCapabilityDiagnostics,
+  runDeepResearch,
+} from './deepResearchEngine.ts';
 import { CHAT_TOOLS, LIVE_TOOLS } from './jarvisTools.ts';
 import {
   type ActiveMcpSummary,
@@ -455,6 +460,18 @@ export function registerLiveVoiceWs(server: http.Server): void {
                                 crossReview: mus.crossReview,
                               };
                             }
+                            if (allowedKind === 'research_deep') {
+                              updateProgress(22, 'Investigando GitHub, npm, Hugging Face e Web com evidências...');
+                              const rec = await runDeepResearch({ objective: jobPrompt });
+                              return {
+                                replyText: rec.reportMarkdown,
+                                providerLabel: 'Jarvis Deep Research Engine v2.0',
+                                sources: [
+                                  ...rec.webSources,
+                                  ...rec.relevantProjects.slice(0, 8).map((p) => ({ title: `${p.name} (${p.platform})`, uri: p.url })),
+                                ].slice(0, 12),
+                              };
+                            }
                             updateProgress(35, 'Processando geração detalhada em segundo plano...');
                             const routed = await routeCognitiveChat({
                               messages: [{ role: 'user', text: jobPrompt }],
@@ -667,6 +684,84 @@ export function registerLiveVoiceWs(server: http.Server): void {
                             },
                           });
                         }
+                      } else if (fc.name === 'run_deep_research' && args.objective) {
+                        try {
+                          const rec = await runDeepResearch({
+                            objective: String(args.objective),
+                            includeWeb: args.includeWeb !== false,
+                            includeHuggingFace: args.includeHuggingFace !== false,
+                            includeNpm: args.includeNpm !== false,
+                          });
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: true,
+                              id: rec.id,
+                              status: rec.status,
+                              platformsConsulted: rec.platformsConsulted,
+                              projectsFound: rec.relevantProjects.length,
+                              readmesAnalyzed: rec.relevantProjects.filter((p) => p.readmeAnalyzed).length,
+                              limitations: rec.limitations,
+                              report: rec.reportMarkdown.slice(0, 3500),
+                            },
+                          });
+                        } catch (resErr) {
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: false,
+                              error: resErr instanceof Error ? resErr.message : 'Falha na pesquisa profunda.',
+                            },
+                          });
+                        }
+                      } else if (fc.name === 'diagnose_capabilities') {
+                        try {
+                          const diag = await runCapabilityDiagnostics();
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: true,
+                              summary: diag.summary,
+                              items: diag.items.map((it) => ({
+                                capability: it.capability,
+                                status: it.status,
+                                evidence: it.evidence,
+                                limitation: it.limitation,
+                              })),
+                            },
+                          });
+                        } catch (diagErr) {
+                          responses.push({
+                            id: fc.id,
+                            name: fc.name,
+                            response: {
+                              ok: false,
+                              error: diagErr instanceof Error ? diagErr.message : 'Falha no diagnóstico.',
+                            },
+                          });
+                        }
+                      } else if (fc.name === 'get_research_evidence_logs') {
+                        const logs = listResearchEvidenceLogs(Number(args.limit) || 5);
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: true,
+                            count: logs.length,
+                            logs: logs.map((l) => ({
+                              id: l.id,
+                              timestamp: l.timestamp,
+                              objective: l.objective,
+                              status: l.status,
+                              platformsConsulted: l.platformsConsulted,
+                              queriesCount: l.queriesExecuted.length,
+                              projectsCount: l.relevantProjects.length,
+                            })),
+                          },
+                        });
                       } else if (fc.name === 'list_pending_evolutions') {
                         const pendingOnly = pendingEvolutionsCache.filter((p) => !p.status || p.status === 'pending');
                         responses.push({

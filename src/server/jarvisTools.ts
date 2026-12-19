@@ -725,6 +725,64 @@ export function createJarvisTools(forLive: boolean): FunctionDeclaration[] {
         },
       },
     },
+    {
+      name: 'run_deep_research',
+      description:
+        'Executa uma pesquisa profunda REAL e multiplataforma (GitHub REST API com múltiplas consultas + leitura real de READMEs, npm Registry para MCPs/bibliotecas, Hugging Face Hub e Web Google Search Grounding). Registra evidências auditáveis e gera o Relatório de Investigação Jarvis obrigatório. NUNCA diga que pesquisou sem chamar esta ferramenta.',
+      ...nb,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          objective: {
+            type: Type.STRING,
+            description: 'Objetivo exato da investigação (ex: melhorias de voz em tempo real, VAD e barge-in para agentes IA).',
+          },
+          includeWeb: {
+            type: Type.BOOLEAN,
+            description: 'Se true (padrão), inclui Google Search Grounding quando disponível.',
+          },
+          includeHuggingFace: {
+            type: Type.BOOLEAN,
+            description: 'Se true (padrão), consulta modelos/recursos no Hugging Face Hub API.',
+          },
+          includeNpm: {
+            type: Type.BOOLEAN,
+            description: 'Se true (padrão), consulta pacotes/MCPs no npm Registry API.',
+          },
+        },
+        required: ['objective'],
+      },
+    },
+    {
+      name: 'diagnose_capabilities',
+      description:
+        'Executa testes REAIS ao vivo de todas as capacidades externas do Jarvis (web search, GitHub repos, GitHub code search, leitura de READMEs, Hugging Face, npm MCPs, leitura HTML, ledger de evidências e navegador headless) e retorna o status verificado de cada uma.',
+      ...nb,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          reason: {
+            type: Type.STRING,
+            description: 'Motivo do autodiagnóstico.',
+          },
+        },
+      },
+    },
+    {
+      name: 'get_research_evidence_logs',
+      description:
+        'Consulta o ledger REAL de evidências de pesquisas executadas (data/hora, plataformas, queries, códigos HTTP, projetos analisados e erros). Use sempre que o operador perguntar "Você realmente pesquisou?".',
+      ...nb,
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          limit: {
+            type: Type.INTEGER,
+            description: 'Quantidade máxima de registros recentes (padrão 5).',
+          },
+        },
+      },
+    },
   ];
 }
 

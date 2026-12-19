@@ -629,6 +629,111 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['sectorLabel', 'queries', 'improvementNote', 'status', 'lastScannedAtIso', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(sectorId);
       }
+
+      function isValidEvidenceEventV3(data, userId) {
+        return data.ownerId is string
+          && data.ownerId == userId
+          && isValidId(data.ownerId)
+          && data.schemaVersion == '3.0'
+          && data.seq is int
+          && data.seq >= 1
+          && data.seq <= 10000000
+          && data.taskId is string
+          && data.taskId.size() >= 1
+          && data.taskId.size() <= 128
+          && (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() <= 160))
+          && data.source in ['backend', 'tool', 'research', 'diagnostics', 'auditor', 'security']
+          && data.toolName is string
+          && data.toolName.size() >= 1
+          && data.toolName.size() <= 120
+          && data.operation is string
+          && data.operation.size() >= 1
+          && data.operation.size() <= 160
+          && (!('paramsSanitizedJson' in data) || (data.paramsSanitizedJson is string && data.paramsSanitizedJson.size() <= 4000))
+          && data.startedAt is string
+          && data.startedAt.size() >= 10
+          && data.startedAt.size() <= 64
+          && data.completedAt is string
+          && data.completedAt.size() >= 10
+          && data.completedAt.size() <= 64
+          && data.durationMs is int
+          && data.durationMs >= 0
+          && data.durationMs <= 86400000
+          && data.status in ['SUCCESS', 'ERROR', 'PARTIAL', 'AUTH_REQUIRED', 'PERMISSION_DENIED', 'BLOCKED', 'TAMPER_ATTEMPT']
+          && data.resultSummary is string
+          && data.resultSummary.size() <= 1200
+          && (!('externalRefs' in data) || (
+            data.externalRefs is list
+            && data.externalRefs.size() <= 20
+            && (data.externalRefs.size() == 0 || (data.externalRefs[0] is string && data.externalRefs[0].size() <= 400))
+          ))
+          && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 600))
+          && data.prevHash is string
+          && data.prevHash.size() >= 7
+          && data.prevHash.size() <= 128
+          && data.eventHash is string
+          && data.eventHash.size() == 64
+          && data.keyId is string
+          && data.keyId.size() >= 8
+          && data.keyId.size() <= 64
+          && data.signature is string
+          && data.signature.size() >= 20
+          && data.signature.size() <= 256
+          && data.createdAt is timestamp;
+      }
+
+      match /v3EvidenceEvents/{eventId} {
+        allow get: if isOwner(userId) && isValidId(eventId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(eventId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'schemaVersion', 'seq', 'taskId', 'source', 'toolName', 'operation', 'startedAt', 'completedAt', 'durationMs', 'status', 'resultSummary', 'prevHash', 'eventHash', 'keyId', 'signature', 'createdAt'])
+          && incoming().keys().hasOnly(['ownerId', 'schemaVersion', 'seq', 'taskId', 'idempotencyKey', 'source', 'toolName', 'operation', 'paramsSanitizedJson', 'startedAt', 'completedAt', 'durationMs', 'status', 'resultSummary', 'externalRefs', 'errorMessage', 'prevHash', 'eventHash', 'keyId', 'signature', 'createdAt'])
+          && isValidEvidenceEventV3(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      function isValidEvidenceTamperLogV3(data, userId) {
+        return data.ownerId is string
+          && data.ownerId == userId
+          && isValidId(data.ownerId)
+          && data.schemaVersion == '3.0'
+          && data.timestamp is string
+          && data.timestamp.size() >= 10
+          && data.timestamp.size() <= 64
+          && data.targetEventId is string
+          && data.targetEventId.size() >= 1
+          && data.targetEventId.size() <= 128
+          && data.attemptType in ['forbidden_update', 'forbidden_delete', 'duplicate_payload_mismatch', 'hash_chain_break', 'invalid_signature', 'owner_spoof_attempt', 'unknown_key']
+          && data.reason is string
+          && data.reason.size() >= 1
+          && data.reason.size() <= 400
+          && (!('detailsSanitized' in data) || (data.detailsSanitized is string && data.detailsSanitized.size() <= 800))
+          && data.keyId is string
+          && data.keyId.size() >= 8
+          && data.keyId.size() <= 64
+          && data.signature is string
+          && data.signature.size() >= 20
+          && data.signature.size() <= 256
+          && data.createdAt is timestamp;
+      }
+
+      match /v3EvidenceTamperLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(logId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll(['ownerId', 'schemaVersion', 'timestamp', 'targetEventId', 'attemptType', 'reason', 'keyId', 'signature', 'createdAt'])
+          && incoming().keys().hasOnly(['ownerId', 'schemaVersion', 'timestamp', 'targetEventId', 'attemptType', 'reason', 'detailsSanitized', 'keyId', 'signature', 'createdAt'])
+          && isValidEvidenceTamperLogV3(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
     }
   }
 }
